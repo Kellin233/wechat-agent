@@ -109,7 +109,7 @@ def claim_due_digests(db: Database, *, now_dt: datetime | None = None) -> list[t
 
 
 class BackgroundScheduler:
-    """Lightweight daemon thread ticking reminders, daily digests, and offline diagnosis."""
+    """Lightweight daemon thread ticking reminders, digests, diagnosis, and consolidation."""
 
     def __init__(
         self,
@@ -118,7 +118,10 @@ class BackgroundScheduler:
         on_outbound_added: Callable[[], None],
         on_digest_due: Callable[[str, str, str], None] | None = None,
         on_diagnosis_due: Callable[[], None] | None = None,
+        on_consolidation_due: Callable[[], None] | None = None,
         diagnosis_interval_s: float = 21600.0,
+        consolidation_interval_s: float = 21600.0,
+        consolidation_join_timeout_s: float = 5.0,
         interval_s: float = 10.0,
     ) -> None:
         self._db = db
@@ -127,9 +130,20 @@ class BackgroundScheduler:
         self._on_diagnosis_due = on_diagnosis_due
         self._diagnosis_interval_s = max(0.0, float(diagnosis_interval_s))
         self._last_diagnosis_ts: float = time.time()
+        self._on_consolidation_due = on_consolidation_due
+        self._consolidation_interval_s = max(0.0, float(consolidation_interval_s))
+        self._last_consolidation_ts: float = time.time()
+        self._consolidation_join_timeout_s = max(0.0, float(consolidation_join_timeout_s))
+        self._consolidation_thread: threading.Thread | None = None
+        self._consolidation_lock = threading.Lock()
         self._interval_s = max(1.0, interval_s)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+
+    @property
+    def stopping(self) -> bool:
+        """True once shutdown began; long-running background callbacks should abort."""
+        return self._stop.is_set()
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -140,6 +154,37 @@ class BackgroundScheduler:
 
     def stop(self) -> None:
         self._stop.set()
+        with self._consolidation_lock:
+            thread = self._consolidation_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=self._consolidation_join_timeout_s)
+
+    def _start_consolidation(self) -> None:
+        """Start the single-flight consolidation worker without blocking `tick_once`."""
+        with self._consolidation_lock:
+            if self._stop.is_set():
+                return
+            if self._consolidation_thread is not None and self._consolidation_thread.is_alive():
+                return
+            thread = threading.Thread(
+                target=self._run_consolidation,
+                name="agent-consolidation",
+                daemon=True,
+            )
+            self._consolidation_thread = thread
+            thread.start()
+
+    def _run_consolidation(self) -> None:
+        try:
+            if self._on_consolidation_due is not None and not self._stop.is_set():
+                self._on_consolidation_due()
+        except Exception as exc:  # noqa: BLE001 - background task must never crash the ticker
+            # Never log provider payloads or raw identifiers.
+            print(f"[scheduler:consolidation-err] {type(exc).__name__}", flush=True)
+        finally:
+            with self._consolidation_lock:
+                if self._consolidation_thread is threading.current_thread():
+                    self._consolidation_thread = None
 
     def tick_once(self) -> None:
         fired = fire_due_reminders(self._db)
@@ -159,6 +204,11 @@ class BackgroundScheduler:
                     self._on_diagnosis_due()
                 except Exception as exc:
                     print(f"[scheduler:diagnosis-err] {exc!r}", flush=True)
+        if self._on_consolidation_due is not None and self._consolidation_interval_s > 0:
+            now_ts = time.time()
+            if (now_ts - self._last_consolidation_ts) >= self._consolidation_interval_s:
+                self._last_consolidation_ts = now_ts
+                self._start_consolidation()
 
     def _run(self) -> None:
         while not self._stop.is_set():
