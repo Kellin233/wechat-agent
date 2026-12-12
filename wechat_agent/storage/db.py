@@ -337,6 +337,58 @@ CREATE TABLE IF NOT EXISTS sticker_usage (
     last_used_at    REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (sticker_id, scope_id)
 );
+
+CREATE TABLE IF NOT EXISTS episode_summaries (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_id                TEXT NOT NULL,
+    period_start            REAL NOT NULL,
+    period_end              REAL NOT NULL,
+    summary                 TEXT NOT NULL,
+    source_event_ids_json   TEXT NOT NULL DEFAULT '[]',
+    created_at              REAL NOT NULL,
+    updated_at              REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_episode_scope_period
+    ON episode_summaries (scope_id, period_end DESC);
+
+CREATE TABLE IF NOT EXISTS member_profiles (
+    scope_id                TEXT NOT NULL,
+    subject_id              TEXT NOT NULL,
+    display_name            TEXT NOT NULL DEFAULT '',
+    profile_text            TEXT NOT NULL DEFAULT '',
+    familiarity             INTEGER NOT NULL DEFAULT 1,
+    source_event_ids_json   TEXT NOT NULL DEFAULT '[]',
+    updated_at              REAL NOT NULL,
+    PRIMARY KEY (scope_id, subject_id)
+);
+
+CREATE TABLE IF NOT EXISTS expression_styles (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_id                TEXT NOT NULL,
+    situation               TEXT NOT NULL,
+    style                   TEXT NOT NULL,
+    source_event_ids_json   TEXT NOT NULL DEFAULT '[]',
+    created_at              REAL NOT NULL,
+    updated_at              REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_expression_scope_updated
+    ON expression_styles (scope_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS consolidation_watermarks (
+    scope_id                TEXT PRIMARY KEY,
+    last_message_id         INTEGER NOT NULL DEFAULT 0,
+    updated_at              REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS derived_sources (
+    scope_id                TEXT NOT NULL,
+    asset_type              TEXT NOT NULL,
+    asset_id                TEXT NOT NULL,
+    source_event_id         TEXT NOT NULL,
+    PRIMARY KEY (scope_id, asset_type, asset_id, source_event_id)
+);
+CREATE INDEX IF NOT EXISTS idx_derived_scope_source
+    ON derived_sources (scope_id, source_event_id);
 """
 
 

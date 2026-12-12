@@ -197,6 +197,48 @@ class ScopedMemory:
             rows = conn.execute(sql, params).fetchall()
         return [_row_to_memory(r) for r in rows]
 
+    def _purge_derived_assets_in_tx(
+        self, conn: sqlite3.Connection, source_event_id: str
+    ) -> None:
+        """Delete every derived hippocampus asset that traces back to a forgotten event.
+
+        Assets are removed whole (even if they also cite other sources) so forgotten content
+        cannot survive inside a mixed-source summary. The tombstone is written by the caller.
+        """
+        assets = conn.execute(
+            """
+            SELECT asset_type, asset_id FROM derived_sources
+            WHERE scope_id = ? AND source_event_id = ?
+            """,
+            (self.scope_id, source_event_id),
+        ).fetchall()
+        table_for = {
+            "episode": ("episode_summaries", "id"),
+            "profile": ("member_profiles", "subject_id"),
+            "style": ("expression_styles", "id"),
+        }
+        for row in assets:
+            asset_type = str(row["asset_type"])
+            asset_id = str(row["asset_id"])
+            target = table_for.get(asset_type)
+            if target is not None:
+                table, key = target
+                conn.execute(
+                    f"DELETE FROM {table} WHERE scope_id = ? AND {key} = ?",
+                    (self.scope_id, asset_id),
+                )
+            conn.execute(
+                """
+                DELETE FROM derived_sources
+                WHERE scope_id = ? AND asset_type = ? AND asset_id = ?
+                """,
+                (self.scope_id, asset_type, asset_id),
+            )
+        conn.execute(
+            "DELETE FROM derived_sources WHERE scope_id = ? AND source_event_id = ?",
+            (self.scope_id, source_event_id),
+        )
+
     def forget(self, memory_id: int) -> tuple[bool, int]:
         """Atomically delete memory item in this scope, record source tombstone, and advance context_version."""
         now = time.time()
@@ -217,12 +259,14 @@ class ScopedMemory:
                 return False, int(row["context_version"]) if row else self.scope.context_version
 
             if existing is not None and existing["source_event_id"]:
+                source_event_id = str(existing["source_event_id"])
+                self._purge_derived_assets_in_tx(conn, source_event_id)
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO forgotten_sources (scope_id, source_event_id, forgotten_at)
                     VALUES (?, ?, ?)
                     """,
-                    (self.scope_id, str(existing["source_event_id"]), now),
+                    (self.scope_id, source_event_id, now),
                 )
 
             conn.execute(

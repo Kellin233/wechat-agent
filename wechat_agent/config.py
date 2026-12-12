@@ -65,6 +65,8 @@ class AgentConfig:
     media_max_bytes: int = 500 * 1024 * 1024
     media_max_age_s: float = 7 * 86400.0
     diagnosis_interval_s: float = 21600.0
+    consolidation_interval_s: float = 21600.0
+    consolidation_max_groups: int = 5
 
     @property
     def db_path(self) -> Path:
@@ -125,4 +127,8 @@ class AgentConfig:
             media_max_bytes=int(os.getenv("AGENT_MEDIA_MAX_BYTES", str(500 * 1024 * 1024))),
             media_max_age_s=float(os.getenv("AGENT_MEDIA_MAX_AGE_S", str(7 * 86400))),
             diagnosis_interval_s=float(os.getenv("AGENT_DIAGNOSIS_INTERVAL_S", "21600")),
+            consolidation_interval_s=float(
+                os.getenv("AGENT_CONSOLIDATION_INTERVAL_S", "21600")
+            ),
+            consolidation_max_groups=int(os.getenv("AGENT_CONSOLIDATION_MAX_GROUPS", "5")),
         )

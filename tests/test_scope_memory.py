@@ -8,9 +8,10 @@ from typing import Any, Sequence
 from wechat_agent.config import AgentConfig
 from wechat_agent.core.session import SessionRuntime
 from wechat_agent.core.tools import ToolRegistry
+from wechat_agent.memory.service import ScopedMemory
 from wechat_agent.storage.db import Database
 from wechat_agent.tools.builtin import register_builtin_tools
-from wechat_agent.types import InboundEvent, LLMResponse
+from wechat_agent.types import InboundEvent, LLMResponse, Scope
 
 
 class RecordingProvider:
@@ -262,3 +263,68 @@ def test_ambiguous_member_nickname_rejected(tmp_path: Path) -> None:
         )
     )
     assert "重名" in res.reply_text
+
+
+def test_forget_purges_derived_assets_with_tombstone(tmp_path: Path) -> None:
+    """`/forget` must atomically remove derived hippocampus assets and block resurrection."""
+    db = Database(tmp_path / "agent.db")
+    scope = Scope("group", "group:g1@chatroom", "g1@chatroom")
+    with db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO scopes (scope_id, scope_type, conversation_id, updated_at) VALUES (?, 'group', ?, ?)",
+            (scope.scope_id, scope.conversation_id, 1000.0),
+        )
+        ep = conn.execute(
+            "INSERT INTO episode_summaries (scope_id, period_start, period_end, summary, source_event_ids_json, created_at, updated_at) VALUES (?, 1, 2, '合成事件', '[\"evt-r1\"]', 2, 2)",
+            (scope.scope_id,),
+        )
+        conn.execute(
+            "INSERT INTO member_profiles (scope_id, subject_id, display_name, profile_text, familiarity, source_event_ids_json, updated_at) VALUES (?, 'u1', '合成测试用户 A', '合成画像', 1, '[\"evt-r1\"]', 2)",
+            (scope.scope_id,),
+        )
+        st = conn.execute(
+            "INSERT INTO expression_styles (scope_id, situation, style, source_event_ids_json, created_at, updated_at) VALUES (?, '合成情境', '合成风格', '[\"evt-r1\"]', 2, 2)",
+            (scope.scope_id,),
+        )
+        for asset_type, asset_id in (
+            ("episode", str(ep.lastrowid)),
+            ("profile", "u1"),
+            ("style", str(st.lastrowid)),
+        ):
+            conn.execute(
+                "INSERT INTO derived_sources (scope_id, asset_type, asset_id, source_event_id) VALUES (?, ?, ?, 'evt-r1')",
+                (scope.scope_id, asset_type, asset_id),
+            )
+        # A second group must never be touched by this scope's forget.
+        conn.execute(
+            "INSERT INTO member_profiles (scope_id, subject_id, display_name, profile_text, familiarity, source_event_ids_json, updated_at) VALUES ('group:g2@chatroom', 'u1', '合成测试用户 A', '另一个群画像', 1, '[\"evt-x\"]', 2)"
+        )
+
+    mem = ScopedMemory(db, scope)
+    item = mem.add("合成记忆", subject_id="u1", category="member_trait", source_event_id="evt-r1")
+    ok, new_version = mem.forget(item.id)
+    assert ok and new_version == 2
+
+    with db.read() as conn:
+        tomb = conn.execute(
+            "SELECT 1 FROM forgotten_sources WHERE scope_id = ? AND source_event_id = 'evt-r1'",
+            (scope.scope_id,),
+        ).fetchone()
+        assert tomb is not None
+        for table in ("episode_summaries", "member_profiles", "expression_styles", "derived_sources"):
+            assert conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE scope_id = ?", (scope.scope_id,)
+            ).fetchone()[0] == 0
+        other = conn.execute(
+            "SELECT profile_text FROM member_profiles WHERE scope_id = 'group:g2@chatroom'"
+        ).fetchone()
+        assert other["profile_text"] == "另一个群画像"
+
+    # A tombstoned source can never be re-attached to new memory.
+    try:
+        mem.add("复活尝试", subject_id="u1", category="member_trait", source_event_id="evt-r1")
+    except ValueError as exc:
+        assert str(exc) == "source_event_forgotten"
+    else:  # pragma: no cover - explicit failure if resurrection is allowed
+        raise AssertionError("forgotten source was resurrected")
+    db.close()

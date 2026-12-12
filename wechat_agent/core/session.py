@@ -40,11 +40,13 @@ from wechat_agent.core.preprocess import (
 from wechat_agent.core.scheduler import BackgroundScheduler
 from wechat_agent.core.skills import collect_mounted_tools
 from wechat_agent.core.tools import ToolContext, ToolRegistry
+from wechat_agent.memory.consolidator import run_memory_consolidation
 from wechat_agent.memory.context import (
     ContextBuilder,
     format_member_roster,
     load_persona_meta,
 )
+from wechat_agent.memory.hot_context import build_hot_memory_section
 from wechat_agent.memory.service import ScopedHistory, ScopedMemory
 from wechat_agent.providers.base import LLMProvider
 from wechat_agent.rsi.diagnosis import EvolutionDraftStore, run_diagnosis_batch
@@ -251,7 +253,9 @@ class SessionRuntime:
             on_outbound_added=self._notify_outbound,
             on_digest_due=self.run_daily_digest,
             on_diagnosis_due=self._run_scheduled_diagnosis,
+            on_consolidation_due=self._run_scheduled_consolidation,
             diagnosis_interval_s=config.diagnosis_interval_s,
+            consolidation_interval_s=config.consolidation_interval_s,
         )
         self._scope_locks_guard = threading.Lock()
         self._scope_locks: dict[str, threading.RLock] = {}
@@ -281,6 +285,8 @@ class SessionRuntime:
         self._burst_cond = threading.Condition()
         self._burst_buffers: dict[tuple[str, str], _BurstBuffer] = {}
         self._self_nick: str = ""
+        # Round-robin cursor so groups beyond `consolidation_max_groups` are not starved.
+        self._consolidation_cursor: int = 0
 
     def _scope_lock(self, scope_id: str) -> threading.RLock:
         with self._scope_locks_guard:
@@ -1896,7 +1902,15 @@ class SessionRuntime:
                     if allow_turn_tools
                     else None
                 )
-                extra_sections = (soup_section,) if soup_section is not None else ()
+                extra_sections_list: list[Any] = []
+                if soup_section is not None:
+                    extra_sections_list.append(soup_section)
+                hot_section = build_hot_memory_section(
+                    self.db, scope.scope_id, actor.user_id, clean_text
+                )
+                if hot_section is not None:
+                    extra_sections_list.append(hot_section)
+                extra_sections = tuple(extra_sections_list)
                 mounted_tools = (
                     collect_mounted_tools(
                         self.config.skills_dir,
@@ -2299,6 +2313,43 @@ class SessionRuntime:
                 f"[evolution:diagnosis] reviewed={res.get('signalsReviewed')} created={res.get('draftsCreated')} updated={res.get('draftsUpdated')}",
                 flush=True,
             )
+
+    def _run_scheduled_consolidation(self) -> None:
+        """Consolidate at most `consolidation_max_groups` enabled groups per scheduler tick.
+
+        Runs on the scheduler's single-flight daemon thread; checks `scheduler.stopping`
+        between scopes so shutdown never waits for the whole backlog.
+        """
+        limit = max(1, int(self.config.consolidation_max_groups))
+        all_ids = sorted(self.enabled_group_ids())
+        if not all_ids:
+            return
+        start = self._consolidation_cursor % len(all_ids)
+        ordered = all_ids[start:] + all_ids[:start]
+        batch = ordered[:limit]
+        self._consolidation_cursor = (start + len(batch)) % len(all_ids)
+        for conversation_id in batch:
+            if self.scheduler.stopping:
+                break
+            scope_id = Scope.make_id("group", conversation_id)
+            try:
+                res = run_memory_consolidation(
+                    self.db,
+                    self.provider,
+                    scope_id,
+                    max_messages=200,
+                    max_chars=12000,
+                    timeout_s=60.0,
+                )
+            except Exception as exc:  # noqa: BLE001 - one bad scope must not stop the batch
+                # Never log raw scope/conversation identifiers.
+                print(f"[hippocampus:err] {type(exc).__name__}", flush=True)
+                continue
+            if not res.get("ok"):
+                print(
+                    f"[hippocampus:skip] reason={res.get('reason')}",
+                    flush=True,
+                )
 
     def evolution_status(self) -> dict[str, Any]:
         paused_file = self.config.data_dir / "auto_merge_paused.json"
