@@ -8,12 +8,16 @@ Security invariant:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from typing import Any
 
 from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec, get_disabled_tools
+from wechat_agent.rsi.diagnosis import collect_known_runtime_names, scrub_sensitive_text
 from wechat_agent.types import ToolResult
+
+MAX_UPGRADE_REQUEST_CHARS = 500
 
 CAPABILITY_ALIASES: dict[str, str] = {
     "manage_quotes": "manage_quotes",
@@ -332,6 +336,166 @@ def _h_toggle_group_feature(ctx: ToolContext, args: dict[str, Any]) -> ToolResul
     return ToolResult(ok=True, data={"feature": tool_name, "enabled": bool(enabled_val)}, display_text=msg, llm_summary=msg)
 
 
+def _require_runtime(ctx: ToolContext) -> Any | None:
+    runtime = getattr(ctx, "runtime", None)
+    if runtime is None:
+        return None
+    return runtime
+
+
+def _h_submit_feature_upgrade(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
+    """Queue an admin feature request as a scoped, pending-review L3 draft (no LLM)."""
+    raw = str(args.get("request") or "").strip()
+    if not raw and ctx.raw_args:
+        raw = ctx.raw_args.strip()
+    if not raw:
+        return ToolResult(
+            ok=False,
+            display_text="用法：`/升级 <需求描述>`（别名 `/提需求`）",
+            llm_summary="缺少需求描述",
+            error="invalid_args",
+        )
+    if len(raw) > MAX_UPGRADE_REQUEST_CHARS:
+        msg = f"需求描述过长（最多 {MAX_UPGRADE_REQUEST_CHARS} 字），未写入草稿。"
+        return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="request_too_long")
+
+    runtime = _require_runtime(ctx)
+    if runtime is None:
+        msg = "自进化控制面当前不可用。"
+        return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="runtime_unavailable")
+
+    # Never persist the raw admin text: reuse the deterministic privacy scrubber
+    # (with DB-known nicknames) and never echo the request through logs/replies.
+    runtime_names = collect_known_runtime_names(ctx.db)
+    normalized = " ".join(
+        scrub_sensitive_text(raw, runtime_names=runtime_names).split()
+    ).strip()
+    digest = hashlib.sha256(normalized.lower().encode("utf-8")).hexdigest()[:16]
+    title = normalized[:80] or "管理员提交的功能需求"
+
+    draft, created = runtime.evolution_store.upsert_draft(
+        fingerprint=f"feature-{digest}",
+        classification="L3_FEATURE",
+        title=title,
+        summary=normalized,
+        suspected_files=[],
+        allow_feature_pending=True,
+    )
+    verb = "新建" if created else "合并到现有"
+    msg = f"✅ 已{verb}功能草稿 {draft.draft_id}（状态：{draft.status}，仅入队待人工审核）"
+    return ToolResult(
+        ok=True,
+        data={
+            "draft_id": draft.draft_id,
+            "created": created,
+            "status": draft.status,
+            "classification": draft.classification,
+        },
+        display_text=msg,
+        llm_summary=msg,
+    )
+
+
+def _h_evolution_checkup(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
+    """Run the canonical runtime diagnosis path once (same as scheduler/HTTP)."""
+    runtime = _require_runtime(ctx)
+    if runtime is None:
+        msg = "自进化控制面当前不可用。"
+        return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="runtime_unavailable")
+    try:
+        # Match the scheduled diagnosis entrypoint (`_run_scheduled_diagnosis`).
+        res = runtime.run_evolution_diagnosis(limit=25)
+    except Exception as exc:  # noqa: BLE001 - command must never crash the turn
+        msg = f"⚠️ 体检执行失败：{type(exc).__name__}"
+        return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="diagnosis_failed")
+
+    if not res.get("ok"):
+        err = str(res.get("error") or "unknown_error")
+        msg = f"⚠️ 体检未完成：{err}"
+        return ToolResult(ok=False, display_text=msg, llm_summary=msg, error=err)
+
+    reviewed = int(res.get("signalsReviewed") or 0)
+    created = int(res.get("draftsCreated") or 0)
+    updated = int(res.get("draftsUpdated") or 0)
+    draft_ids = [str(x) for x in (res.get("draftIds") or [])][:5]
+    lines = [
+        "🩺 体检完成（本次）：",
+        f"- 处理信号：{reviewed} 条",
+        f"- 新建草稿：{created} 条 | 合并：{updated} 条",
+        "- 草稿编号：" + ("、".join(draft_ids) if draft_ids else "无"),
+    ]
+    msg = "\n".join(lines)
+    return ToolResult(
+        ok=True,
+        data={
+            "signalsReviewed": reviewed,
+            "draftsCreated": created,
+            "draftsUpdated": updated,
+            "draftIds": draft_ids,
+        },
+        display_text=msg,
+        llm_summary=msg,
+    )
+
+
+def _h_evolution_status_report(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
+    """Report unreviewed signals, per-status draft counts, top-5 pending, and breaker state."""
+    runtime = _require_runtime(ctx)
+    if runtime is None:
+        msg = "自进化控制面当前不可用。"
+        return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="runtime_unavailable")
+    try:
+        status = runtime.evolution_status()
+        pending = runtime.evolution_store.list_drafts(status="pending_review", limit=5)
+    except Exception as exc:  # noqa: BLE001 - command must never crash the turn
+        msg = f"⚠️ 读取进化状态失败：{type(exc).__name__}"
+        return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="status_failed")
+
+    unreviewed = int(status.get("unreviewedSignals") or 0)
+    counts = {
+        str(k): int(v) for k, v in (status.get("draftCounts") or {}).items()
+    }
+    breaker = status.get("circuitBreaker") or {}
+    paused = bool(breaker.get("paused"))
+    runtime_names = collect_known_runtime_names(ctx.db)
+    reason = scrub_sensitive_text(
+        str(breaker.get("reason") or ""), runtime_names=runtime_names
+    ).strip()
+
+    lines = [
+        "📊 自进化状态：",
+        f"- 未审信号：{unreviewed} 条",
+        "- 草稿计数："
+        + ("、".join(f"{k}: {counts[k]}" for k in sorted(counts)) if counts else "无"),
+    ]
+    if pending:
+        lines.append("- 待审前 5 条：")
+        for draft in pending:
+            title = scrub_sensitive_text(
+                draft.title, runtime_names=runtime_names
+            )[:60]
+            lines.append(f"  • {draft.draft_id}：{title}")
+    else:
+        lines.append("- 待审前 5 条：无")
+    if paused:
+        lines.append(f"- 熔断开关：已暂停（{reason or '手动暂停'}）")
+    else:
+        lines.append("- 熔断开关：正常")
+
+    msg = "\n".join(lines)
+    return ToolResult(
+        ok=True,
+        data={
+            "unreviewedSignals": unreviewed,
+            "draftCounts": counts,
+            "pendingDraftIds": [d.draft_id for d in pending],
+            "paused": paused,
+        },
+        display_text=msg,
+        llm_summary=msg,
+    )
+
+
 def register_permission_tools(registry: ToolRegistry) -> None:
     specs = (
         ToolSpec(
@@ -443,6 +607,64 @@ def register_permission_tools(registry: ToolRegistry) -> None:
                 "additionalProperties": False,
             },
             handler=_h_toggle_group_feature,
+        ),
+        ToolSpec(
+            name="upgrade_feature",
+            commands=("/升级", "/提需求"),
+            scopes=("dm",),
+            admin_only=True,
+            expose_to_llm=False,
+            allow_llm_for_admin=False,
+            help_group="自进化",
+            help_usage="/升级 <需求描述>",
+            help_desc="登记一条新功能需求草稿（仅入队待审，不自动合并）",
+            description=(
+                "超级管理员私聊专用：把一条新功能需求写入待审草稿队列（L3_FEATURE，"
+                "pending_review）。相同需求会按稳定指纹合并；不会自动改代码或合并到 main。"
+            ),
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "request": {"type": "string", "description": "功能需求描述（最多 500 字）"}
+                },
+                "required": ["request"],
+                "additionalProperties": False,
+            },
+            handler=_h_submit_feature_upgrade,
+        ),
+        ToolSpec(
+            name="evolution_checkup",
+            commands=("/体检", "/诊断"),
+            scopes=("dm",),
+            admin_only=True,
+            expose_to_llm=False,
+            allow_llm_for_admin=False,
+            help_group="自进化",
+            help_usage="/体检",
+            help_desc="立即跑一次离线自进化体检（limit=25，复用定时诊断路径）",
+            description=(
+                "超级管理员私聊专用：触发一次与定时任务相同（limit=25）的离线诊断，"
+                "返回本次处理的信号数、草稿数和草稿编号；不回传原始聊天记录。"
+            ),
+            parameters_schema={"type": "object", "properties": {}, "additionalProperties": False},
+            handler=_h_evolution_checkup,
+        ),
+        ToolSpec(
+            name="evolution_status_report",
+            commands=("/进化状态",),
+            scopes=("dm",),
+            admin_only=True,
+            expose_to_llm=False,
+            allow_llm_for_admin=False,
+            help_group="自进化",
+            help_usage="/进化状态",
+            help_desc="查看未审信号、各状态草稿数、待审前 5 条与熔断状态",
+            description=(
+                "超级管理员私聊专用：汇总自进化控制面状态（未审信号数、各状态草稿数、"
+                "待审前 5 条标题、熔断开关）。"
+            ),
+            parameters_schema={"type": "object", "properties": {}, "additionalProperties": False},
+            handler=_h_evolution_status_report,
         ),
     )
     for s in specs:

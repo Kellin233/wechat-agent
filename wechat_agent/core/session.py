@@ -1741,6 +1741,7 @@ class SessionRuntime:
                         provider=self.provider,
                         event_id=event.event_id,
                         raw_args=raw_args,
+                        runtime=self,
                     )
                     res = spec.handler(ctx, parsed_args)
                     cmd_exec_ok = bool(res.ok)
