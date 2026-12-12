@@ -182,6 +182,7 @@ def test_offline_diagnosis_anonymizes_before_and_after_llm_and_dedups(tmp_path: 
                     "suspected_files": ["wechat_agent/tools/core_primitives.py", "tests/test_tz.py"],
                     "suggested_test": "构造 UTC 04:07 时间戳并断言输出 12:07",
                     "signal_ids": [1, 2],
+                    "turn_refs": ["T1"],
                 },
                 {
                     "fingerprint": "forbidden-workflow-edit",
@@ -263,6 +264,7 @@ def test_offline_diagnosis_anonymizes_before_and_after_llm_and_dedups(tmp_path: 
             summary="重复上报",
             suspected_files=["wechat_agent/tools/core_primitives.py"],
             source_signal_ids=[99],
+            scope_id="group:g_evo@chatroom",
         )
         assert created is False
         assert 99 in merged_draft.source_signal_ids

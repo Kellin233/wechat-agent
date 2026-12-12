@@ -44,6 +44,7 @@ from wechat_agent.memory.consolidator import run_memory_consolidation
 from wechat_agent.memory.context import (
     ContextBuilder,
     format_member_roster,
+    list_available_personas,
     load_persona_meta,
 )
 from wechat_agent.memory.hot_context import build_hot_memory_section
@@ -2524,7 +2525,15 @@ class SessionRuntime:
 
     def run_evolution_diagnosis(self, *, limit: int = 20) -> dict[str, Any]:
         """Run one offline diagnosis pass over unreviewed signals and new bot turns."""
-        bot_names = tuple(n for n in (self._self_nick,) if n)
+        # Bot aliases may belong to any per-group persona, not only the default one.
+        persona_names = list_available_personas(self.config.personas_dir) or [
+            self.config.default_persona
+        ]
+        aliases: set[str] = set()
+        for persona_name in persona_names:
+            persona_aliases, _ = load_persona_meta(self.config.personas_dir, persona_name)
+            aliases.update(a for a in persona_aliases if a and a.strip())
+        bot_names = tuple(n for n in (self._self_nick, *sorted(aliases)) if n and n.strip())
         return run_diagnosis_batch(
             self.db,
             self.planner_provider,
