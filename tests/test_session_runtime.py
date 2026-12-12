@@ -414,7 +414,7 @@ def test_group_cross_speaker_same_prompt_coalesce_and_dedup(tmp_path: Path) -> N
     rt.sync_heartbeat(startup=True, self_nick="星际派蒙")
     rt.set_group_enabled("grp@chatroom", True, display_name="测试群")
 
-    # 1. KL and Bob send identical @ question within 50ms -> coalesced into ONE LLM call with both names
+    # 1. Dave and Bob send identical @ question within 50ms -> coalesced into ONE LLM call with both names
     outcomes: list[Any] = []
     lock = threading.Lock()
 
@@ -425,8 +425,8 @@ def test_group_cross_speaker_same_prompt_coalesce_and_dedup(tmp_path: Path) -> N
         with lock:
             outcomes.append(out)
 
-    t1 = threading.Thread(target=_send, args=("cp-1", "u_dave", "Dave", "@星际派蒙 和你有什么关系？"))
-    t2 = threading.Thread(target=_send, args=("cp-2", "u_mz", "Bob", "@星际派蒙 和你有什么关系？"))
+    t1 = threading.Thread(target=_send, args=("cp-1", "u_dave", "Dave", "@星际派蒙 今天天气怎么样？"))
+    t2 = threading.Thread(target=_send, args=("cp-2", "u_bob", "Bob", "@星际派蒙 今天天气怎么样？"))
     t1.start()
     time.sleep(0.05)
     t2.start()
@@ -442,7 +442,7 @@ def test_group_cross_speaker_same_prompt_coalesce_and_dedup(tmp_path: Path) -> N
 
     # 2. admin sends the same @ question 1s later (within 15s window) -> deduped at 0 LLM cost
     o3 = rt.handle_event(
-        InboundEvent("cp-3", "grp@chatroom", True, "wxid_admin", "admin", "@星际派蒙 和你有什么关系？", True, timestamp=time.time())
+        InboundEvent("cp-3", "grp@chatroom", True, "wxid_admin", "admin", "@星际派蒙 今天天气怎么样？", True, timestamp=time.time())
     )
     assert o3.ambient_only and o3.reason == "group_same_prompt_deduped"
     assert len(seen_inputs) == 1
