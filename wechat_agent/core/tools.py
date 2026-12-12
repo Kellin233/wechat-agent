@@ -37,6 +37,9 @@ class ToolContext:
     provider: LLMProvider | None = None
     event_id: str = ""
     raw_args: str = ""
+    # Optional SessionRuntime injection for admin control-plane handlers that must reuse
+    # the canonical runtime diagnosis/status paths instead of duplicating them.
+    runtime: Any | None = None
 
 
 ToolHandler = Callable[[ToolContext, dict[str, Any]], ToolResult]
