@@ -14,13 +14,14 @@ from wechat_agent.memory.service import ScopedMemory
 from wechat_agent.storage.db import Database
 from wechat_agent.tools.all import register_all_tools
 from wechat_agent.tools.stickers import (
+    _h_delete_sticker,
     _h_send_sticker,
     index_sticker,
     pick_sticker_semantic,
     record_sticker_usage,
     sticker_id_for,
 )
-from wechat_agent.types import Actor, InboundEvent, LLMResponse, Scope
+from wechat_agent.types import Actor, InboundEvent, LLMResponse, MediaAttachment, Scope
 
 PNG = b"\x89PNG\r\n\x1a\nfake"
 
@@ -57,6 +58,8 @@ def _make_runtime(
     *,
     reply_responses: Sequence[LLMResponse] = (),
     planner_responses: Sequence[LLMResponse] = (),
+    proactive_cooldown_s: float = 150.0,
+    ambient_probe_every_n: int = 12,
 ) -> tuple[SessionRuntime, _SeqProvider, _SeqProvider]:
     from wechat_agent.tools.all import register_all_tools as _register
 
@@ -74,7 +77,8 @@ def _make_runtime(
         group_hourly_cap=0,
         output_dedup_window_s=0.0,
         group_prompt_dedup_window_s=0.0,
-        proactive_cooldown_s=150.0,
+        proactive_cooldown_s=proactive_cooldown_s,
+        ambient_probe_every_n=ambient_probe_every_n,
     )
     db = Database(cfg.db_path)
     reply_prov = _SeqProvider(reply_responses)
@@ -154,6 +158,8 @@ def test_index_sticker_defaults_and_fake_captioner(tmp_path: Path) -> None:
     outside = tmp_path / "evil.png"
     outside.write_bytes(PNG)
     assert index_sticker(db, root, pack="klee", path=outside) is None
+    assert index_sticker(db, root, pack="..", path=happy) is None
+    assert index_sticker(db, root, pack="../klee", path=happy) is None
     with db.read() as conn:
         assert conn.execute("SELECT COUNT(*) FROM sticker_index").fetchone()[0] == 2
 
@@ -301,13 +307,15 @@ def test_group_repeater_sticker_only_dispatches_single_image(tmp_path: Path) -> 
             "SELECT usage_count FROM sticker_usage WHERE scope_id = 'group:g1@chatroom'"
         ).fetchall()
         assert len(usage) == 1 and usage[0]["usage_count"] == 1
+        # No fabricated assistant turn: sticker_only is delivered straight to outbound.
+        assert conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0] == 0
 
     assert rt._last_proactive_reply_at.get("group:g1@chatroom", 0.0) > 0.0
     assert rt._ambient_since_probe.get("group:g1@chatroom") == 0
     rt.db.close()
 
 
-def test_sticker_only_no_match_and_disallowed_trigger_emit_nothing(tmp_path: Path) -> None:
+def test_sticker_only_no_match_is_silent_and_disallowed_falls_back_to_text(tmp_path: Path) -> None:
     # No matching sticker for the planner's mood.
     rt, reply_prov, planner_prov = _make_runtime(
         tmp_path / "nomatch",
@@ -343,11 +351,139 @@ def test_sticker_only_no_match_and_disallowed_trigger_emit_nothing(tmp_path: Pat
     res2 = rt2.handle_event(
         InboundEvent("al1", "g3@chatroom", True, "u1", "Alice", "测试助手你怎么看", False)
     )
-    assert res2.reason == "sticker_only_disallowed"
-    assert res2.outbound_ids == ()
+    # alias_hit may not use sticker_only; it must degrade to a normal text reply.
+    assert res2.reason == "agent_replied"
+    assert len(res2.outbound_ids) == 1
     assert len(planner_prov2.calls) == 1
-    assert reply_prov2.calls == []
+    assert len(reply_prov2.calls) == 1
     with rt2.db.read() as conn:
-        assert conn.execute("SELECT COUNT(*) FROM outbound_commands WHERE kind = 'image'").fetchone()[0] == 0
+        kinds = [
+            str(r["kind"])
+            for r in conn.execute("SELECT kind FROM outbound_commands ORDER BY rowid").fetchall()
+        ]
+        assert kinds == ["text"]
         assert conn.execute("SELECT status FROM inbox_tasks WHERE event_id = 'al1'").fetchone()[0] == "done"
     rt2.db.close()
+
+
+def test_sticker_only_rate_limited_marks_dropped_without_outbound(tmp_path: Path) -> None:
+    rt, reply_prov, _planner_prov = _make_runtime(
+        tmp_path,
+        planner_responses=[
+            LLMResponse(content='{"action":"sticker_only","reason":"接梗","mood":"无语"}')
+        ],
+    )
+    _make_sticker(rt.config.stickers_dir, "assistant", "无语.png")
+    rt.set_group_enabled("g4@chatroom", True, display_name="测试群")
+    rt.handle_event(InboundEvent("rl-on", "g4@chatroom", True, "wxid_admin", "admin", "/插话 on", True))
+    rt.handle_event(InboundEvent("rl1", "g4@chatroom", True, "u1", "Alice", "同句", False))
+    rt.handle_event(InboundEvent("rl2", "g4@chatroom", True, "u2", "Bob", "同句", False))
+
+    # Initial read-only precheck passes, but the deferred consume check rejects.
+    def _fake_rate_limit(scope_id: str, actor: Actor, *, consume: bool = True) -> tuple[bool, str]:
+        return (True, "") if not consume else (False, "cooldown")
+
+    rt._check_group_rate_limit = _fake_rate_limit  # type: ignore[assignment]
+    res = rt.handle_event(InboundEvent("rl3", "g4@chatroom", True, "u3", "Carol", "同句", False))
+
+    assert res.rate_limited and res.reason == "cooldown"
+    assert res.outbound_ids == ()
+    assert reply_prov.calls == []
+    with rt.db.read() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM outbound_commands WHERE kind = 'image'").fetchone()[0] == 0
+        assert conn.execute("SELECT status FROM inbox_tasks WHERE event_id = 'rl3'").fetchone()[0] == "dropped"
+        assert conn.execute("SELECT COUNT(*) FROM sticker_usage").fetchone()[0] == 0
+    rt.db.close()
+
+
+def test_ambient_bubble_sticker_only_dispatch_and_recent_silent_skip(tmp_path: Path) -> None:
+    rt, reply_prov, planner_prov = _make_runtime(
+        tmp_path,
+        planner_responses=[
+            LLMResponse(content='{"action":"sticker_only","reason":"冒泡","mood":"鼓掌"}'),
+            LLMResponse(content='{"action":"sticker_only","reason":"冒泡","mood":"鼓掌"}'),
+        ],
+        proactive_cooldown_s=0.0,
+        ambient_probe_every_n=1,
+    )
+    _make_sticker(rt.config.stickers_dir, "assistant", "鼓掌.png")
+    rt.set_group_enabled("g5@chatroom", True, display_name="测试群")
+    rt.handle_event(InboundEvent("am-on", "g5@chatroom", True, "wxid_admin", "admin", "/冒泡 on", True))
+
+    first = rt.handle_event(InboundEvent("am1", "g5@chatroom", True, "u1", "Alice", "今天真不错", False))
+    assert first.reason == "sticker_only"
+    assert len(first.outbound_ids) == 1
+    assert reply_prov.calls == []
+    with rt.db.read() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM outbound_commands WHERE kind = 'image'").fetchone()[0] == 1
+
+    # A second ambient probe within the 30-minute window has no eligible candidate -> silent skip.
+    second = rt.handle_event(InboundEvent("am2", "g5@chatroom", True, "u2", "Bob", "确实不错", False))
+    assert second.reason == "sticker_only_no_match"
+    assert second.ambient_only
+    assert second.outbound_ids == ()
+    assert len(planner_prov.calls) == 2
+    assert reply_prov.calls == []
+    with rt.db.read() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM outbound_commands WHERE kind = 'image'").fetchone()[0] == 1
+        assert conn.execute("SELECT status FROM inbox_tasks WHERE event_id = 'am2'").fetchone()[0] == "done"
+        assert conn.execute("SELECT COUNT(*) FROM turns").fetchone()[0] == 0
+    rt.db.close()
+
+
+def test_saved_sticker_uses_provider_captioner(tmp_path: Path) -> None:
+    rt, reply_prov, _planner_prov = _make_runtime(
+        tmp_path,
+        reply_responses=[
+            LLMResponse(content='{"tags":["开心","庆祝"],"caption":"笑脸比耶"}'),
+        ],
+    )
+    rt.handle_event(
+        InboundEvent("cap-arm", "wxid_admin", False, "wxid_admin", "admin", "/存表情 开心")
+    )
+    upload = tmp_path / "upload.png"
+    upload.write_bytes(PNG)
+    saved = rt.handle_event(
+        InboundEvent(
+            "cap-up",
+            "wxid_admin",
+            False,
+            "wxid_admin",
+            "admin",
+            "",
+            media=(MediaAttachment(kind="image", mime="image/png", local_path=str(upload)),),
+        )
+    )
+    assert saved.reason == "sticker_saved"
+    assert len(reply_prov.calls) == 1  # one offline vision-caption call
+    with rt.db.read() as conn:
+        row = conn.execute(
+            "SELECT emotion_tags, caption FROM sticker_index WHERE rel_path LIKE 'assistant/开心%'"
+        ).fetchone()
+    assert row is not None
+    assert "开心" in json.loads(row["emotion_tags"]) and "庆祝" in json.loads(row["emotion_tags"])
+    assert row["caption"] == "笑脸比耶"
+    rt.db.close()
+
+
+def test_delete_sticker_clears_index_and_usage_so_reupload_is_usable(tmp_path: Path) -> None:
+    cfg = AgentConfig(data_dir=tmp_path / "data", default_persona="klee")
+    stamp = _make_sticker(cfg.stickers_dir, "klee", "开心.png")
+    db = Database(cfg.db_path)
+    scope = Scope("group", "group:gD@chatroom", "gD@chatroom")
+
+    first = _h_send_sticker(_tool_ctx(db, cfg, scope), {"tag": "开心"})
+    assert first.ok
+    ctx = _tool_ctx(db, cfg, scope)
+    ctx.raw_args = "开心"
+    deleted = _h_delete_sticker(ctx, {})
+    assert deleted.ok and not stamp.exists()
+    with db.read() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM sticker_index").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM sticker_usage").fetchone()[0] == 0
+
+    # Re-uploading the same filename must not inherit the old last_used_at.
+    stamp.write_bytes(PNG)
+    again = _h_send_sticker(_tool_ctx(db, cfg, scope), {"tag": "开心"})
+    assert again.ok and len(again.outbound_media) == 1
+    db.close()

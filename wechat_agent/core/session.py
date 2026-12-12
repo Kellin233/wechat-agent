@@ -1513,6 +1513,7 @@ class SessionRuntime:
                             user_id=actor.user_id,
                             persona=persona,
                             src_image_path=Path(att.local_path),
+                            provider=self.provider,
                         )
                         if saved is not None:
                             tag, dst = saved
@@ -1686,20 +1687,21 @@ class SessionRuntime:
                     )
                     # sticker_only is a Left-Brain action that bypasses ContextBuilder/AgentLoop
                     # entirely: at most one image is dispatched, and only for proactive triggers.
-                    if planner_decision.action == "sticker_only":
-                        sticker_selection = None
-                        no_match_reason = "sticker_only_disallowed"
-                        if planner_trigger in ("group_repeater", "ambient_bubble"):
-                            no_match_reason = "sticker_only_no_match"
-                            sticker_selection = resolve_sticker_selection(
-                                db=self.db,
-                                stickers_root=self.config.stickers_dir,
-                                persona=persona,
-                                scope_id=scope.scope_id,
-                                query=planner_decision.mood or planner_decision.hint or clean_text,
-                                now=time.time(),
-                                window_s=STICKER_ANTI_REPEAT_WINDOW_S,
-                            )
+                    # Any other trigger (alias_hit/active_dialog/free_reply) is normalized back to a
+                    # normal text reply below, never silently dropped.
+                    if planner_decision.action == "sticker_only" and planner_trigger in (
+                        "group_repeater",
+                        "ambient_bubble",
+                    ):
+                        sticker_selection = resolve_sticker_selection(
+                            db=self.db,
+                            stickers_root=self.config.stickers_dir,
+                            persona=persona,
+                            scope_id=scope.scope_id,
+                            query=planner_decision.mood or planner_decision.hint or clean_text,
+                            now=time.time(),
+                            window_s=STICKER_ANTI_REPEAT_WINDOW_S,
+                        )
                         if sticker_selection is None:
                             if claimed_group_prompt:
                                 self._release_group_prompt(
@@ -1709,7 +1711,7 @@ class SessionRuntime:
                                 now_d = time.time()
                                 conn.execute(
                                     "UPDATE inbox_tasks SET status = 'done', error = ?, updated_at = ? WHERE task_id = ?",
-                                    (no_match_reason, now_d, task_id),
+                                    ("sticker_only_no_match", now_d, task_id),
                                 )
                                 for btid in batched_task_ids:
                                     conn.execute(
@@ -1719,7 +1721,7 @@ class SessionRuntime:
                             return ProcessOutcome(
                                 accepted=True,
                                 ambient_only=True,
-                                reason=no_match_reason,
+                                reason="sticker_only_no_match",
                                 input_tokens=planner_decision.input_tokens,
                                 output_tokens=planner_decision.output_tokens,
                             )
@@ -1812,7 +1814,7 @@ class SessionRuntime:
                             output_tokens=planner_decision.output_tokens,
                         )
 
-                    if planner_decision.action != "reply":
+                    if planner_decision.action == "skip":
                         if claimed_group_prompt:
                             self._release_group_prompt(scope.scope_id, actor.user_id, claimed_prompt_text)
                         with self.db.transaction() as conn:

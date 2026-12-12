@@ -251,6 +251,8 @@ def test_persona_sticker_upload_and_native_llm_send(tmp_path: Path) -> None:
     rt, _ = _make_rt(
         tmp_path,
         [
+            # `/存表情` ingestion calls the vision provider once to caption the new asset.
+            LLMResponse(content='{"tags":["开心"],"caption":"笑脸"}'),
             LLMResponse(
                 content="",
                 tool_calls=(ToolCall(call_id="st-1", name="send_sticker", arguments={"tag": "开心"}),),

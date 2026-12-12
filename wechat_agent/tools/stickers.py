@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import random
@@ -18,9 +19,27 @@ from wechat_agent.storage.db import Database
 from wechat_agent.types import OutboundItem, ToolResult
 
 _IMG_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
+_IMG_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
 _SAFE_TAG_RE = re.compile(r"[^\w\u4e00-\u9fff-]+")
 _TOKEN_SPLIT_RE = re.compile(r"[^\w\u4e00-\u9fff]+")
 STICKER_ANTI_REPEAT_WINDOW_S = 1800.0
+
+
+def _safe_pack(pack: str) -> bool:
+    """A pack is a single directory component (defence-in-depth against traversal)."""
+    return (
+        bool(pack)
+        and pack not in (".", "..")
+        and "/" not in pack
+        and "\\" not in pack
+        and not Path(pack).is_absolute()
+    )
 
 
 @dataclass(frozen=True)
@@ -54,6 +73,8 @@ def _default_tags(path: Path, pack: str) -> list[str]:
 
 def _rel_path_for(stickers_root: Path, pack: str, path: Path) -> str | None:
     """Whitelist a sticker path: it must be a real file directly under `<root>/<pack>`."""
+    if not _safe_pack(pack):
+        return None
     try:
         base = (stickers_root / pack).resolve()
         target = path.resolve()
@@ -91,6 +112,59 @@ def _run_captioner(
         raw_tags = [raw_tags]
     tags = [t for t in (sanitize_tag(str(x)) for x in (raw_tags or [])) if t]
     return tags, str(raw_caption or "")[:200]
+
+
+def _strip_json_fence(text: str) -> str:
+    s = (text or "").strip()
+    if s.startswith("```"):
+        s = s.strip("`").strip()
+        if s.lower().startswith("json"):
+            s = s[4:].strip()
+    return s
+
+
+def make_vision_captioner(
+    provider: Any, *, timeout_s: float = 6.0
+) -> Callable[[Path], tuple[list[str], str]]:
+    """Adapt the existing vision-capable provider into an optional sticker captioner.
+
+    Returns `(emotion_tags, caption)`. Any malformed/unsupported response raises so
+    `_run_captioner` falls back to filename/pack tags without blocking ingestion.
+    """
+
+    def _caption(path: Path) -> tuple[list[str], str]:
+        mime = _IMG_MIME.get(path.suffix.lower(), "image/jpeg")
+        b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+        resp = provider.chat(
+            instructions=(
+                "你是表情包语义标注助手。只输出单行 JSON："
+                '{"tags":["情绪词1","情绪词2"],"caption":"不超过40字的客观画面描述"}，'
+                "不要输出任何其它内容。"
+            ),
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "为这张表情包标注 1-3 个情绪/氛围标签和一句简短描述。"},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{mime};base64,{b64}"},
+                        },
+                    ],
+                }
+            ],
+            tools=(),
+            timeout_s=timeout_s,
+        )
+        obj = json.loads(_strip_json_fence(resp.content))
+        if not isinstance(obj, dict):
+            raise ValueError("captioner returned non-object")
+        raw_tags = obj.get("tags") or []
+        if isinstance(raw_tags, str):
+            raw_tags = [raw_tags]
+        return [str(t) for t in raw_tags][:3], str(obj.get("caption") or "")
+
+    return _caption
 
 
 def index_sticker(
@@ -140,6 +214,8 @@ def index_sticker(
 def _persona_files(stickers_root: Path, persona: str) -> list[tuple[str, Path]]:
     files: list[tuple[str, Path]] = []
     for pack in dict.fromkeys((persona, "common")):
+        if not _safe_pack(pack):
+            continue
         pack_dir = stickers_root / pack
         if not pack_dir.is_dir():
             continue
@@ -174,13 +250,19 @@ def _indexed_candidates(db: Database, stickers_root: Path, persona: str) -> list
 def _load_usage(db: Database, scope_id: str, sticker_ids: list[str]) -> dict[str, float]:
     if not sticker_ids:
         return {}
-    placeholders = ",".join("?" for _ in sticker_ids)
+    # Query by scope only, then filter in Python: avoids SQLite's host-dependent
+    # MAX_VARIABLE_NUMBER limit when a large persona library is indexed.
+    wanted = set(sticker_ids)
     with db.read() as conn:
         rows = conn.execute(
-            f"SELECT sticker_id, last_used_at FROM sticker_usage WHERE scope_id = ? AND sticker_id IN ({placeholders})",
-            (scope_id, *sticker_ids),
+            "SELECT sticker_id, last_used_at FROM sticker_usage WHERE scope_id = ?",
+            (scope_id,),
         ).fetchall()
-    return {str(r["sticker_id"]): float(r["last_used_at"] or 0.0) for r in rows}
+    return {
+        str(r["sticker_id"]): float(r["last_used_at"] or 0.0)
+        for r in rows
+        if str(r["sticker_id"]) in wanted
+    }
 
 
 def _score_sticker(row: dict[str, Any], query: str, filename: str) -> int:
@@ -332,6 +414,8 @@ def list_persona_stickers(stickers_root: Path, persona: str) -> dict[str, list[t
     """Return `{tag: [(pack_name, file_path), ...]}` for `persona` + optional `common`."""
     tags: dict[str, list[tuple[str, Path]]] = {}
     for pack in (persona, "common"):
+        if not _safe_pack(pack):
+            continue
         pack_dir = stickers_root / pack
         if not pack_dir.is_dir():
             continue
@@ -370,8 +454,15 @@ def consume_pending_sticker_upload(
     user_id: str,
     persona: str,
     src_image_path: Path,
+    provider: Any | None = None,
 ) -> tuple[str, Path] | None:
-    """If admin previously armed `/存表情 <tag>`, save the uploaded image and clear the arm."""
+    """If admin previously armed `/存表情 <tag>`, save the uploaded image and clear the arm.
+
+    When a vision-capable `provider` is supplied, the new asset is indexed with semantic
+    emotion tags + caption; failures/timeouts fall back to filename/pack tags.
+    """
+    if not _safe_pack(persona):
+        return None
     key = pending_upload_key(scope_id, user_id)
     with db.transaction() as conn:
         row = conn.execute("SELECT value FROM kv_state WHERE key = ?", (key,)).fetchone()
@@ -392,8 +483,16 @@ def consume_pending_sticker_upload(
     fname = f"{tag}{ext}" if not existing else f"{tag}_{len(existing) + 1}{ext}"
     dst = pack_dir / fname
     shutil.copy2(src_image_path, dst)
+    captioner = make_vision_captioner(provider) if provider is not None else None
     try:
-        index_sticker(db, stickers_root, pack=persona, path=dst)
+        index_sticker(
+            db,
+            stickers_root,
+            pack=persona,
+            path=dst,
+            captioner=captioner,
+            captioner_timeout_s=8.0 if captioner is not None else 2.0,
+        )
     except Exception:
         pass  # Ingestion must never fail because metadata indexing failed.
     return tag, dst
@@ -520,16 +619,32 @@ def _h_delete_sticker(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
     if not tag:
         return ToolResult(ok=False, display_text="用法：/删表情 <标签>", error="invalid_tag")
     persona = _current_persona(ctx)
+    if not _safe_pack(persona):
+        return ToolResult(ok=False, display_text="人设目录不合法。", error="invalid_persona")
     pack_dir = _stickers_root(ctx) / persona
-    removed = 0
+    targets: list[Path] = []
     if pack_dir.is_dir():
         for p in list(pack_dir.iterdir()):
             if p.is_file() and p.stem.split("_", 1)[0] == tag:
-                p.unlink(missing_ok=True)
-                removed += 1
-    if removed == 0:
+                targets.append(p)
+    if not targets:
         return ToolResult(ok=False, display_text=f"人设「{persona}」下未找到标签「{tag}」。", error="not_found")
-    return ToolResult(ok=True, display_text=f"已删除人设「{persona}」下标签「{tag}」的 {removed} 张表情包。")
+
+    # Purge asset metadata and per-scope usage so a re-uploaded same-name file
+    # can never inherit a stale "recently sent" window.
+    with ctx.db.transaction() as conn:
+        for p in targets:
+            sticker_id = sticker_id_for(persona, p.name)
+            conn.execute(
+                "DELETE FROM sticker_index WHERE rel_path = ?", (f"{persona}/{p.name}",)
+            )
+            conn.execute("DELETE FROM sticker_usage WHERE sticker_id = ?", (sticker_id,))
+    for p in targets:
+        p.unlink(missing_ok=True)
+    return ToolResult(
+        ok=True,
+        display_text=f"已删除人设「{persona}」下标签「{tag}」的 {len(targets)} 张表情包。",
+    )
 
 
 def register_sticker_tools(registry: ToolRegistry) -> None:
