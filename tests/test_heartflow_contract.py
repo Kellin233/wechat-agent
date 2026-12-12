@@ -84,6 +84,33 @@ def _make_runtime(
     return rt, reply_prov, planner_prov
 
 
+def test_planner_parses_sticker_only_and_sanitizes_mood() -> None:
+    decision = parse_planner_decision(
+        '{"action":"sticker_only","reason":"接梗","mood":" 无语\\n<笑> "}'
+    )
+    assert decision.action == "sticker_only"
+    assert decision.mood == "无语笑"
+
+    long_mood = "很" * 40
+    assert parse_planner_decision(
+        '{"action":"sticker_only","mood":"' + long_mood + '"}'
+    ).mood == "很" * 24
+
+    # Missing mood is allowed; session falls back to hint/text.
+    assert parse_planner_decision('{"action":"sticker_only"}').mood == ""
+
+    # Unknown actions, malformed JSON, and multiple action objects stay fail-closed.
+    assert parse_planner_decision('{"action":"dance","mood":"开心"}').action == "skip"
+    assert parse_planner_decision('{"action":"sticker_only"').action == "skip"
+    assert (
+        parse_planner_decision(
+            '{"action":"sticker_only","mood":"a"} {"action":"reply","reason":"b"}'
+        ).action
+        == "skip"
+    )
+    assert parse_planner_decision('{"action":"sticker_only","mood":"a"}{"action":"sticker_only"}').action == "skip"
+
+
 def test_roster_scope_isolation_alias_hijack_and_untrusted_metadata(tmp_path: Path) -> None:
     rt, reply_prov, _ = _make_runtime(tmp_path, reply_responses=[LLMResponse(content="收到。")])
     rt.set_group_enabled("g_open@chatroom", True, display_name="公开测试群")

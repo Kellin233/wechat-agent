@@ -318,6 +318,25 @@ CREATE TABLE IF NOT EXISTS evolution_drafts (
 );
 CREATE INDEX IF NOT EXISTS idx_evolution_drafts_status_time
     ON evolution_drafts (status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS sticker_index (
+    sticker_id      TEXT PRIMARY KEY,
+    pack            TEXT NOT NULL,
+    rel_path        TEXT NOT NULL UNIQUE,
+    emotion_tags    TEXT NOT NULL DEFAULT '[]',
+    caption         TEXT NOT NULL DEFAULT '',
+    created_at      REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sticker_index_pack
+    ON sticker_index (pack);
+
+CREATE TABLE IF NOT EXISTS sticker_usage (
+    sticker_id      TEXT NOT NULL,
+    scope_id        TEXT NOT NULL,
+    usage_count     INTEGER NOT NULL DEFAULT 0,
+    last_used_at    REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (sticker_id, scope_id)
+);
 """
 
 
