@@ -129,6 +129,23 @@ def detect_feedback_signal(text: str) -> str:
     return ""
 
 
+# Objective, metadata-only signals for bot-turn auditing (never store the source text).
+_CAPABILITY_REFUSAL_RE = re.compile(r"(没办法|做不到|无法|不支持|下载不下来|不能处理)")
+_FEATURE_REQUEST_RE = re.compile(r"(能不能|能否|可不可以|做成|建议|支持)")
+
+
+def detect_capability_refusal(final_reply: str) -> bool:
+    """True when the bot's final reply admits a capability boundary (coarse cue)."""
+    s = (final_reply or "").strip()
+    return bool(s) and bool(_CAPABILITY_REFUSAL_RE.search(s[:600]))
+
+
+def detect_feature_request(text: str) -> bool:
+    """True when a user message carries an explicit feature/suggestion intent cue."""
+    s = (text or "").strip()
+    return bool(s) and bool(_FEATURE_REQUEST_RE.search(s[:240]))
+
+
 class LessonStore:
     """Versioned SQLite store for behavioral lessons and metadata-only feedback events."""
 

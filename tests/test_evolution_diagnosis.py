@@ -41,7 +41,13 @@ class _ScriptedProvider:
         return LLMResponse(content="好的")
 
 
-def _make_runtime(tmp_path: Path, responses: list[LLMResponse]) -> tuple[SessionRuntime, _ScriptedProvider]:
+def _make_runtime(
+    tmp_path: Path,
+    responses: list[LLMResponse],
+    *,
+    planner_provider: Any = None,
+    **cfg_overrides: Any,
+) -> tuple[SessionRuntime, _ScriptedProvider]:
     pdir = tmp_path / "personas"
     pdir.mkdir(parents=True, exist_ok=True)
     (pdir / "assistant.md").write_text("---\nname: 小助手\n---\n你是助手。", encoding="utf-8")
@@ -54,15 +60,39 @@ def _make_runtime(tmp_path: Path, responses: list[LLMResponse]) -> tuple[Session
         output_dedup_window_s=0.0,
         group_prompt_dedup_window_s=0.0,
         in_dialog_window_s=0.0,  # Keep ambient test crisp without sticky follow-up
+        **cfg_overrides,
     )
     db = Database(cfg.db_path)
     prov = _ScriptedProvider(responses)
     reg = ToolRegistry()
     register_all_tools(reg, config=cfg)
-    rt = SessionRuntime(config=cfg, db=db, provider=prov, registry=reg)
+    rt = SessionRuntime(
+        config=cfg,
+        db=db,
+        provider=prov,
+        registry=reg,
+        planner_provider=planner_provider,
+    )
     rt.sync_heartbeat(startup=True, self_nick="小助手")
     rt.set_group_enabled("g_evo@chatroom", True, display_name="测试私密群名")
     return rt, prov
+
+
+class _SkipPlanner:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def chat(self, **kwargs: Any) -> LLMResponse:
+        self.calls += 1
+        return LLMResponse(content='{"action":"skip","reason":"test_skip"}')
+
+
+def _signal_kinds(rt: SessionRuntime) -> list[str]:
+    with rt.db.read() as conn:
+        return [
+            str(r["signal_kind"])
+            for r in conn.execute("SELECT signal_kind FROM feedback_events ORDER BY id ASC").fetchall()
+        ]
 
 
 def test_classify_risk_tier_enforces_deterministic_boundaries() -> None:
@@ -189,8 +219,20 @@ def test_offline_diagnosis_anonymizes_before_and_after_llm_and_dedups(tmp_path: 
         res1 = rt.run_evolution_diagnosis(limit=20)
         assert res1["ok"] is True
         assert res1["signalsReviewed"] == 2
+        assert res1["turnsReviewed"] == 1  # the d1 @ turn + its bot reply is audited too
         assert res1["draftsCreated"] == 2
         assert "真实群友张三" not in json.dumps(res1["l1Notes"], ensure_ascii=False)
+
+        # The mixed feedback+turn payload itself never carries identifiers.
+        diag_payload = str(prov.calls[1]["messages"][-1]["content"])
+        assert '"signals"' in diag_payload and '"bot_turns"' in diag_payload
+        for raw in ("真实群友张三", "测试私密群名", "小助手", "g_evo@chatroom", "u_real1", "d1"):
+            assert raw not in diag_payload
+        with rt.db.read() as conn:
+            wm = conn.execute(
+                "SELECT last_message_id FROM diagnosis_watermarks WHERE scope_id = 'group:g_evo@chatroom'"
+            ).fetchone()
+        assert wm is not None and int(wm["last_message_id"]) > 0
 
         # Verify persisted drafts are strictly scrubbed and deterministically tiered
         drafts = rt.evolution_store.list_drafts()
@@ -242,5 +284,142 @@ def test_offline_diagnosis_anonymizes_before_and_after_llm_and_dedups(tmp_path: 
         assert st["unreviewedSignals"] == 0
         assert st["draftCounts"]["issue_created"] == 1
         assert st["circuitBreaker"]["paused"] is True
+    finally:
+        rt.db.close()
+
+
+def test_double_reply_burst_is_recorded_once_per_pair(tmp_path: Path) -> None:
+    rt, _ = _make_runtime(
+        tmp_path,
+        [LLMResponse(content="第一轮回答"), LLMResponse(content="第二轮回答")],
+    )
+    try:
+        rt.handle_event(
+            InboundEvent("dq1", "g_evo@chatroom", True, "u_pair", "真实群友甲", "@小助手 第一件事", True)
+        )
+        rt.handle_event(
+            InboundEvent("dq2", "g_evo@chatroom", True, "u_pair", "真实群友甲", "@小助手 第二件事", True)
+        )
+        kinds = _signal_kinds(rt)
+        assert kinds.count("double_reply_burst") == 1
+
+        with rt.db.read() as conn:
+            note = str(
+                conn.execute(
+                    "SELECT signal_note FROM feedback_events WHERE signal_kind = 'double_reply_burst'"
+                ).fetchone()["signal_note"]
+            )
+        assert "第一轮回答" not in note and "第二件事" not in note
+    finally:
+        rt.db.close()
+
+
+def test_multi_bubble_single_turn_does_not_trigger_double_reply(tmp_path: Path) -> None:
+    reply = "今天天气真的很好，我们下午一起出去走走吧。顺便可以去超市买点水果和饮料回来！晚上大家再一起做饭吃。"
+    rt, _ = _make_runtime(tmp_path, [LLMResponse(content=reply)])
+    try:
+        out = rt.handle_event(
+            InboundEvent("mb1", "g_evo@chatroom", True, "u_bubble", "真实群友乙", "@小助手 今天安排", True)
+        )
+        assert len(out.outbound_ids) > 1  # one turn emitted several bubbles
+        assert "double_reply_burst" not in _signal_kinds(rt)
+    finally:
+        rt.db.close()
+
+
+def test_double_reply_needs_same_user_and_window(tmp_path: Path) -> None:
+    rt, _ = _make_runtime(
+        tmp_path,
+        [LLMResponse(content="甲的回答"), LLMResponse(content="乙的回答")],
+    )
+    try:
+        rt.handle_event(
+            InboundEvent("du1", "g_evo@chatroom", True, "u_one", "真实群友丙", "@小助手 甲的问题", True)
+        )
+        rt.handle_event(
+            InboundEvent("du2", "g_evo@chatroom", True, "u_two", "真实群友丁", "@小助手 乙的问题", True)
+        )
+        assert "double_reply_burst" not in _signal_kinds(rt)
+    finally:
+        rt.db.close()
+
+    rt2, _ = _make_runtime(
+        tmp_path / "boundary",
+        [LLMResponse(content="超时后的回答"), LLMResponse(content="超时后的回答二")],
+        double_reply_window_s=0.01,
+    )
+    try:
+        rt2.handle_event(
+            InboundEvent("dt1", "g_evo@chatroom", True, "u_same", "真实群友戊", "@小助手 早先的问题", True)
+        )
+        time.sleep(0.05)
+        rt2.handle_event(
+            InboundEvent("dt2", "g_evo@chatroom", True, "u_same", "真实群友戊", "@小助手 后来另一个问题", True)
+        )
+        assert "double_reply_burst" not in _signal_kinds(rt2)
+    finally:
+        rt2.db.close()
+
+
+def test_capability_refusal_signal_is_per_turn_and_text_free(tmp_path: Path) -> None:
+    rt, _ = _make_runtime(tmp_path, [LLMResponse(content="这个我确实没办法帮你下载下来，抱歉。")])
+    try:
+        rt.handle_event(
+            InboundEvent("cr1", "g_evo@chatroom", True, "u_cap", "真实群友己", "@小助手 帮我下这个视频", True)
+        )
+        kinds = _signal_kinds(rt)
+        assert kinds.count("capability_refusal") == 1
+        with rt.db.read() as conn:
+            note = str(
+                conn.execute(
+                    "SELECT signal_note FROM feedback_events WHERE signal_kind = 'capability_refusal'"
+                ).fetchone()["signal_note"]
+            )
+        assert "下载" not in note and "没办法" not in note
+    finally:
+        rt.db.close()
+
+
+def test_explicit_feature_request_requires_mention_or_alias_in_group(tmp_path: Path) -> None:
+    planner = _SkipPlanner()
+    rt, _ = _make_runtime(
+        tmp_path,
+        [LLMResponse(content="好的，我记下了")],
+        planner_provider=planner,
+    )
+    try:
+        # Explicit @ mention + suggestion intent -> one signal
+        rt.handle_event(
+            InboundEvent(
+                "fr1", "g_evo@chatroom", True, "u_feat", "真实群友庚", "@小助手 能不能加个天气预报功能", True
+            )
+        )
+        kinds = _signal_kinds(rt)
+        assert kinds.count("explicit_feature_request") == 1
+
+        # Recognized alias without explicit @ -> one more signal (planner skips the reply)
+        rt.handle_event(
+            InboundEvent(
+                "fr2", "g_evo@chatroom", True, "u_feat", "真实群友庚", "小助手 能不能加个天气预报功能", False
+            )
+        )
+        assert _signal_kinds(rt).count("explicit_feature_request") == 2
+
+        # No mention/alias at all -> not recorded
+        rt.handle_event(
+            InboundEvent(
+                "fr3", "g_evo@chatroom", True, "u_feat", "真实群友庚", "能不能加个天气预报功能", False
+            )
+        )
+        assert _signal_kinds(rt).count("explicit_feature_request") == 2
+
+        with rt.db.read() as conn:
+            notes = [
+                str(r["signal_note"])
+                for r in conn.execute(
+                    "SELECT signal_note FROM feedback_events WHERE signal_kind = 'explicit_feature_request'"
+                ).fetchall()
+            ]
+        assert all("天气预报" not in n for n in notes)
     finally:
         rt.db.close()

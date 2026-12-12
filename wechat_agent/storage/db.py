@@ -306,6 +306,7 @@ CREATE TABLE IF NOT EXISTS evolution_drafts (
     suspected_files_json   TEXT NOT NULL DEFAULT '[]',
     suggested_test         TEXT NOT NULL DEFAULT '',
     source_signal_ids_json TEXT NOT NULL DEFAULT '[]',
+    source_turn_refs_json  TEXT NOT NULL DEFAULT '[]',
     signal_count           INTEGER NOT NULL DEFAULT 1,
     status                 TEXT NOT NULL DEFAULT 'pending_review',
     github_issue_number    INTEGER NOT NULL DEFAULT 0,
@@ -380,6 +381,12 @@ CREATE TABLE IF NOT EXISTS consolidation_watermarks (
     updated_at              REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS diagnosis_watermarks (
+    scope_id                TEXT PRIMARY KEY,
+    last_message_id         INTEGER NOT NULL DEFAULT 0,
+    updated_at              REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS derived_sources (
     scope_id                TEXT NOT NULL,
     asset_type              TEXT NOT NULL,
@@ -432,6 +439,15 @@ class Database:
             if "aliases_json" not in km_cols:
                 self._conn.execute(
                     "ALTER TABLE known_members ADD COLUMN aliases_json TEXT NOT NULL DEFAULT '[]'"
+                )
+
+            ed_cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(evolution_drafts)").fetchall()
+            }
+            if "source_turn_refs_json" not in ed_cols:
+                self._conn.execute(
+                    "ALTER TABLE evolution_drafts ADD COLUMN source_turn_refs_json TEXT NOT NULL DEFAULT '[]'"
                 )
             self._migrate_canonical_tool_names()
 

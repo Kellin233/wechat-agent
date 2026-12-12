@@ -66,6 +66,10 @@ class AgentConfig:
     media_max_bytes: int = 500 * 1024 * 1024
     media_max_age_s: float = 7 * 86400.0
     diagnosis_interval_s: float = 21600.0
+    diagnosis_first_lookback_messages: int = 200
+    diagnosis_scan_max_messages: int = 400
+    diagnosis_max_turns_per_scope: int = 20
+    double_reply_window_s: float = 10.0
     consolidation_interval_s: float = 21600.0
     consolidation_max_groups: int = 5
 
@@ -129,6 +133,18 @@ class AgentConfig:
             media_max_bytes=int(os.getenv("AGENT_MEDIA_MAX_BYTES", str(500 * 1024 * 1024))),
             media_max_age_s=float(os.getenv("AGENT_MEDIA_MAX_AGE_S", str(7 * 86400))),
             diagnosis_interval_s=float(os.getenv("AGENT_DIAGNOSIS_INTERVAL_S", "21600")),
+            diagnosis_first_lookback_messages=max(
+                1, int(os.getenv("AGENT_DIAGNOSIS_FIRST_LOOKBACK_MESSAGES", "200"))
+            ),
+            diagnosis_scan_max_messages=max(
+                1, int(os.getenv("AGENT_DIAGNOSIS_SCAN_MAX_MESSAGES", "400"))
+            ),
+            diagnosis_max_turns_per_scope=max(
+                1, int(os.getenv("AGENT_DIAGNOSIS_MAX_TURNS_PER_SCOPE", "20"))
+            ),
+            double_reply_window_s=max(
+                0.0, float(os.getenv("AGENT_DOUBLE_REPLY_WINDOW_S", "10"))
+            ),
             consolidation_interval_s=float(
                 os.getenv("AGENT_CONSOLIDATION_INTERVAL_S", "21600")
             ),

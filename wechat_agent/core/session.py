@@ -50,7 +50,12 @@ from wechat_agent.memory.hot_context import build_hot_memory_section
 from wechat_agent.memory.service import ScopedHistory, ScopedMemory
 from wechat_agent.providers.base import LLMProvider
 from wechat_agent.rsi.diagnosis import EvolutionDraftStore, run_diagnosis_batch
-from wechat_agent.rsi.lessons import LessonStore, detect_feedback_signal
+from wechat_agent.rsi.lessons import (
+    LessonStore,
+    detect_capability_refusal,
+    detect_feature_request,
+    detect_feedback_signal,
+)
 from wechat_agent.storage.db import Database
 from wechat_agent.tools.games import build_soup_context_section
 from wechat_agent.tools.stickers import (
@@ -285,6 +290,8 @@ class SessionRuntime:
         self._last_proactive_reply_at: dict[str, float] = {}
         self._last_bot_reply_at: dict[str, float] = {}
         self._recent_user_turns: dict[tuple[str, str], deque[tuple[float, str]]] = {}
+        # Last completed outbound turn per (scope, sender) for double-reply detection
+        self._recent_completed_turns: dict[tuple[str, str], tuple[float, str]] = {}
         self._ambient_since_probe: dict[str, int] = {}
         # Per-scope recent outbound text ring buffer for content-level output deduplication
         self._recent_outbound: dict[str, deque[tuple[float, str]]] = {}
@@ -1154,6 +1161,20 @@ class SessionRuntime:
                 with self._rate_lock:
                     self._repeater_state.pop(scope.scope_id, None)
                     self._ambient_since_probe[scope.scope_id] = 0
+                # Metadata-only feature-request signal: explicit bot mention + suggestion cue.
+                if (
+                    not is_stale_event
+                    and (event.mentioned or refer_is_bot)
+                    and detect_feature_request(clean_text)
+                ):
+                    self.lesson_store.record_feedback(
+                        scope_id=scope.scope_id,
+                        event_id=event.event_id,
+                        actor_id=actor.user_id,
+                        signal_kind="explicit_feature_request",
+                        signal_note="group_mention_feature_suggestion",
+                        attribution="unattributed",
+                    )
             elif scope.scope_type == "group" and not explicit_direct:
                 # Issue #7: a same-sender text/image follow-up arriving while a bare @ is
                 # still inside its dedicated debounce window belongs to that single turn,
@@ -1217,6 +1238,19 @@ class SessionRuntime:
                             persona_aliases=persona_aliases,
                         )
                         alias_hit = matches_candidate_terms(clean_text, cand_terms)
+                        if (
+                            alias_hit
+                            and not is_stale_event
+                            and detect_feature_request(clean_text)
+                        ):
+                            self.lesson_store.record_feedback(
+                                scope_id=scope.scope_id,
+                                event_id=event.event_id,
+                                actor_id=actor.user_id,
+                                signal_kind="explicit_feature_request",
+                                signal_note="group_alias_feature_suggestion",
+                                attribution="unattributed",
+                            )
 
                         dialog_key = (scope.scope_id, actor.user_id)
                         with self._rate_lock:
@@ -2241,6 +2275,50 @@ class SessionRuntime:
                 )
 
             now_done = time.time()
+            if (
+                scope.scope_type == "group"
+                and loop_res.final_text
+                and detect_capability_refusal(loop_res.final_text)
+            ):
+                # One per bot turn; never stores the reply text itself.
+                self.lesson_store.record_feedback(
+                    scope_id=scope.scope_id,
+                    event_id=event.event_id,
+                    turn_id=f"turn-{event.event_id}",
+                    actor_id=actor.user_id,
+                    lesson_refs=active_lesson_refs,
+                    observed_ops=obs_ops,
+                    signal_kind="capability_refusal",
+                    signal_note="bot_final_reply_capability_limited",
+                    attribution="unattributed",
+                )
+
+            if scope.scope_type == "group" and out_ids:
+                pair_key = (scope.scope_id, actor.user_id)
+                with self._rate_lock:
+                    prev_turn = self._recent_completed_turns.get(pair_key)
+                    is_double_reply = bool(
+                        prev_turn is not None
+                        and prev_turn[1] != event.event_id
+                        and (now_done - prev_turn[0])
+                        <= float(self.config.double_reply_window_s)
+                    )
+                    self._recent_completed_turns[pair_key] = (now_done, event.event_id)
+                if is_double_reply:
+                    # One record per adjacent completed-turn pair; multi-bubble single turns
+                    # only reach here once.
+                    self.lesson_store.record_feedback(
+                        scope_id=scope.scope_id,
+                        event_id=event.event_id,
+                        turn_id=f"turn-{event.event_id}",
+                        actor_id=actor.user_id,
+                        lesson_refs=active_lesson_refs,
+                        observed_ops=obs_ops,
+                        signal_kind="double_reply_burst",
+                        signal_note="two_completed_turns_within_window",
+                        attribution="unattributed",
+                    )
+
             is_rapid_repeat = False
             norm_prompt = re.sub(r"\s+", "", clean_text).lower()
             with self._rate_lock:
@@ -2445,8 +2523,17 @@ class SessionRuntime:
         return {"ok": True, "commandId": out_ids[0] if out_ids else ""}
 
     def run_evolution_diagnosis(self, *, limit: int = 20) -> dict[str, Any]:
-        """Run one offline diagnosis pass over unreviewed friction signals."""
-        return run_diagnosis_batch(self.db, self.planner_provider, limit=limit)
+        """Run one offline diagnosis pass over unreviewed signals and new bot turns."""
+        bot_names = tuple(n for n in (self._self_nick,) if n)
+        return run_diagnosis_batch(
+            self.db,
+            self.planner_provider,
+            limit=limit,
+            bot_names=bot_names,
+            first_lookback_messages=self.config.diagnosis_first_lookback_messages,
+            scan_max_messages=self.config.diagnosis_scan_max_messages,
+            max_turns_per_scope=self.config.diagnosis_max_turns_per_scope,
+        )
 
     def _run_scheduled_diagnosis(self) -> None:
         res = self.run_evolution_diagnosis(limit=25)
