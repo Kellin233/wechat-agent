@@ -65,12 +65,24 @@ TIER1_EXCLUDED_TOOLS: frozenset[str] = frozenset(
 )
 
 _SECRET_SCRUB_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("[REDACTED_KEY]", re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b")),
-    ("[REDACTED_TOKEN]", re.compile(r"\b(?:ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{16,})\b")),
-    ("[REDACTED_WXID]", re.compile(r"\bwxid_[A-Za-z0-9_-]{2,}\b")),
-    ("[REDACTED_GROUP]", re.compile(r"\b[A-Za-z0-9_-]+@chatroom\b")),
-    ("[REDACTED_IP]", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")),
+    # Unicode-aware lookarounds instead of \b: CJK characters are \w, so a token
+    # glued to Chinese text has no word boundary and would otherwise leak.
+    ("[REDACTED_KEY]", re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])")),
+    (
+        "[REDACTED_TOKEN]",
+        re.compile(
+            r"(?<![A-Za-z0-9_])(?:ghp_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{16,})(?![A-Za-z0-9_])"
+        ),
+    ),
+    ("[REDACTED_WXID]", re.compile(r"(?<![A-Za-z0-9_-])wxid_[A-Za-z0-9_-]{2,}(?![A-Za-z0-9_-])")),
+    ("[REDACTED_GROUP]", re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]+@chatroom(?![A-Za-z0-9_-])")),
+    (
+        "[REDACTED_IP]",
+        re.compile(r"(?<![\d.])100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}(?![\d.])"),
+    ),
 )
+_URL_QUERY_RE = re.compile(r"(https?://[^\s?#<>\"']+)[?#][^\s<>\"']*", re.IGNORECASE)
+_PHONE_RE = re.compile(r"(?<!\d)(?:\+?86[- ]?)?1[3-9]\d{9}(?!\d)")
 _SLUG_RE = re.compile(r"[^a-z0-9-]+")
 
 
@@ -108,15 +120,25 @@ def classify_risk_tier(files: Sequence[str]) -> str:
 
 
 def scrub_sensitive_text(text: str, *, runtime_names: Sequence[str] = ()) -> str:
-    """Scrub secrets, WeChat identifiers, internal IPs, and known runtime names."""
+    """Scrub secrets, WeChat identifiers, internal IPs, phones, URLs, and runtime names.
+
+    Patterns use Unicode-aware lookarounds (not `\\b`) so tokens glued to CJK text are
+    still redacted, e.g. `功能wxid_synthetic` -> `功能[REDACTED_WXID]`.
+    """
     out = str(text or "")
+    out = _URL_QUERY_RE.sub(r"\1", out)
     for repl, pat in _SECRET_SCRUB_PATTERNS:
         out = pat.sub(repl, out)
     # Sort longest-first so partial nicknames don't break longer display names
     for name in sorted({n.strip() for n in runtime_names if n and len(n.strip()) >= 2}, key=len, reverse=True):
         if name in out:
             out = out.replace(name, "[群友]")
-    return out
+    return _PHONE_RE.sub("[REDACTED_PHONE]", out)
+
+
+def collect_known_runtime_names(db: Database) -> list[str]:
+    """Public accessor for the DB-backed names used by admin-command redaction."""
+    return _collect_known_runtime_names(db)
 
 
 def normalize_fingerprint(raw: str, fallback_title: str = "") -> str:

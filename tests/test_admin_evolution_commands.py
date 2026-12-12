@@ -201,16 +201,65 @@ def test_upgrade_rejects_oversized_text_without_writing(tmp_path: Path) -> None:
 def test_upgrade_scrubs_secrets_before_draft_persistence(tmp_path: Path) -> None:
     secret = "sk-" + "X" * 24
     wxid = "wxid_" + "syntheticupgrade"
+    phone = "138" + "00138000"
+    url_token = "SYNTHTOKENVALUE"
+    nickname = "真实昵称甲"
     rt, _ = _make_runtime(tmp_path)
     try:
-        out = _dm(rt, "up-secret", ADMIN, f"/升级 增加导出功能 {secret} {wxid}")
-        assert secret not in out.reply_text
-        assert wxid not in out.reply_text
+        with rt.db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO known_members (scope_id, user_id, display_name, aliases_json, last_seen_at) "
+                "VALUES (?, 'u1', ?, '[]', ?)",
+                (f"group:{GROUP}", nickname, time.time()),
+            )
+        request = (
+            f"增加导出功能{wxid}紧贴中文 说明{secret}紧贴中文 "
+            f"联系{phone} 详情https://example.com/x?token={url_token} 反馈人{nickname}"
+        )
+        out = _dm(rt, "up-secret", ADMIN, f"/升级 {request}")
+        for token in (secret, wxid, phone, url_token, nickname):
+            assert token not in out.reply_text
 
         draft = rt.evolution_store.list_drafts()[0]
         dumped = json.dumps(draft.to_dict(), ensure_ascii=False)
-        assert secret not in dumped
-        assert wxid not in dumped
+        for token in (secret, wxid, phone, url_token, nickname):
+            assert token not in dumped
+        assert "[REDACTED_KEY]" in dumped
+        assert "[REDACTED_WXID]" in dumped
+        assert "[REDACTED_PHONE]" in dumped
+        assert "[群友]" in dumped
+        assert "https://example.com/x" in dumped
+    finally:
+        rt.db.close()
+
+
+def test_evolution_status_scrubs_titles_with_known_names_and_contacts(tmp_path: Path) -> None:
+    nickname = "真实昵称甲"
+    phone = "139" + "00139000"
+    secret = "sk-" + "Y" * 24
+    wxid = "wxid_" + "syntheticstatus"
+    rt, _ = _make_runtime(tmp_path)
+    try:
+        with rt.db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO known_members (scope_id, user_id, display_name, aliases_json, last_seen_at) "
+                "VALUES (?, 'u2', ?, '[]', ?)",
+                (f"group:{GROUP}", nickname, time.time()),
+            )
+        rt.evolution_store.upsert_draft(
+            fingerprint="status-leak",
+            classification="L2_BUG",
+            title=f"功能{wxid}紧贴{nickname}{phone}{secret}",
+            summary="合成标题",
+            suspected_files=["wechat_agent/core/session.py"],
+        )
+        out = _dm(rt, "status-leak", ADMIN, "/进化状态")
+        text = out.reply_text
+        for token in (nickname, phone, secret, wxid):
+            assert token not in text
+        assert "[REDACTED_WXID]" in text
+        assert "[REDACTED_PHONE]" in text
+        assert "[群友]" in text
     finally:
         rt.db.close()
 
@@ -284,6 +333,31 @@ def test_checkup_alias_and_no_signals_makes_zero_llm_calls(tmp_path: Path) -> No
         out = _dm(rt, "checkup-empty", ADMIN, "/诊断")
         assert "处理信号：0" in out.reply_text
         assert planner.calls == []
+    finally:
+        rt.db.close()
+
+
+def test_checkup_uses_same_scan_limit_as_scheduled_diagnosis(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    rt, _ = _make_runtime(tmp_path)
+    captured: dict[str, Any] = {}
+
+    def fake_diagnosis(*, limit: int = 20) -> dict[str, Any]:
+        captured["limit"] = limit
+        return {
+            "ok": True,
+            "signalsReviewed": 0,
+            "draftsCreated": 0,
+            "draftsUpdated": 0,
+            "draftIds": [],
+        }
+
+    monkeypatch.setattr(rt, "run_evolution_diagnosis", fake_diagnosis)
+    try:
+        out = _dm(rt, "checkup-limit", ADMIN, "/体检")
+        assert "处理信号：0" in out.reply_text
+        assert captured == {"limit": 25}
     finally:
         rt.db.close()
 

@@ -14,7 +14,7 @@ import time
 from typing import Any
 
 from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec, get_disabled_tools
-from wechat_agent.rsi.diagnosis import scrub_sensitive_text
+from wechat_agent.rsi.diagnosis import collect_known_runtime_names, scrub_sensitive_text
 from wechat_agent.types import ToolResult
 
 MAX_UPGRADE_REQUEST_CHARS = 500
@@ -364,9 +364,12 @@ def _h_submit_feature_upgrade(ctx: ToolContext, args: dict[str, Any]) -> ToolRes
         msg = "自进化控制面当前不可用。"
         return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="runtime_unavailable")
 
-    # Never persist the raw admin text: reuse the deterministic privacy scrubber and
-    # never echo the request back through logs/replies.
-    normalized = " ".join(scrub_sensitive_text(raw).split()).strip()
+    # Never persist the raw admin text: reuse the deterministic privacy scrubber
+    # (with DB-known nicknames) and never echo the request through logs/replies.
+    runtime_names = collect_known_runtime_names(ctx.db)
+    normalized = " ".join(
+        scrub_sensitive_text(raw, runtime_names=runtime_names).split()
+    ).strip()
     digest = hashlib.sha256(normalized.lower().encode("utf-8")).hexdigest()[:16]
     title = normalized[:80] or "管理员提交的功能需求"
 
@@ -400,7 +403,8 @@ def _h_evolution_checkup(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
         msg = "自进化控制面当前不可用。"
         return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="runtime_unavailable")
     try:
-        res = runtime.run_evolution_diagnosis()
+        # Match the scheduled diagnosis entrypoint (`_run_scheduled_diagnosis`).
+        res = runtime.run_evolution_diagnosis(limit=25)
     except Exception as exc:  # noqa: BLE001 - command must never crash the turn
         msg = f"⚠️ 体检执行失败：{type(exc).__name__}"
         return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="diagnosis_failed")
@@ -453,7 +457,10 @@ def _h_evolution_status_report(ctx: ToolContext, _args: dict[str, Any]) -> ToolR
     }
     breaker = status.get("circuitBreaker") or {}
     paused = bool(breaker.get("paused"))
-    reason = scrub_sensitive_text(str(breaker.get("reason") or "")).strip()
+    runtime_names = collect_known_runtime_names(ctx.db)
+    reason = scrub_sensitive_text(
+        str(breaker.get("reason") or ""), runtime_names=runtime_names
+    ).strip()
 
     lines = [
         "📊 自进化状态：",
@@ -464,7 +471,9 @@ def _h_evolution_status_report(ctx: ToolContext, _args: dict[str, Any]) -> ToolR
     if pending:
         lines.append("- 待审前 5 条：")
         for draft in pending:
-            title = scrub_sensitive_text(draft.title)[:60]
+            title = scrub_sensitive_text(
+                draft.title, runtime_names=runtime_names
+            )[:60]
             lines.append(f"  • {draft.draft_id}：{title}")
     else:
         lines.append("- 待审前 5 条：无")
@@ -632,9 +641,9 @@ def register_permission_tools(registry: ToolRegistry) -> None:
             allow_llm_for_admin=False,
             help_group="自进化",
             help_usage="/体检",
-            help_desc="立即跑一次离线自进化体检（复用定时/HTTP 同一诊断路径）",
+            help_desc="立即跑一次离线自进化体检（limit=25，复用定时诊断路径）",
             description=(
-                "超级管理员私聊专用：触发一次与定时任务/HTTP 完全相同的离线诊断，"
+                "超级管理员私聊专用：触发一次与定时任务相同（limit=25）的离线诊断，"
                 "返回本次处理的信号数、草稿数和草稿编号；不回传原始聊天记录。"
             ),
             parameters_schema={"type": "object", "properties": {}, "additionalProperties": False},
