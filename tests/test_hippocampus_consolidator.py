@@ -1,4 +1,4 @@
-"""Offline P2.1 hippocampus consolidation, forget tombstones, hot context, and scheduler tests."""
+"""Offline P2.1 hippocampus consolidation, redaction, forget tombstones, hot context, scheduler."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from wechat_agent.config import AgentConfig
 from wechat_agent.core.scheduler import BackgroundScheduler
 from wechat_agent.core.session import SessionRuntime
 from wechat_agent.core.tools import ToolRegistry
+from wechat_agent.memory.consolidator import run_memory_consolidation
 from wechat_agent.memory.context import ContextBuilder, ContextSection
 from wechat_agent.memory.hot_context import build_hot_memory_section
 from wechat_agent.memory.service import ScopedHistory, ScopedMemory
@@ -24,6 +25,14 @@ from wechat_agent.types import Actor, InboundEvent, LLMResponse, Scope
 REPO_ROOT = Path(__file__).resolve().parent.parent
 G1 = "group:g1@chatroom"
 G2 = "group:g2@chatroom"
+# Built at runtime so the repo privacy scanner does not see a literal real-format token,
+# while redaction still receives genuine key/wxid/chatroom/Tailscale formats.
+SECRET_KEY = "sk-" + "SYNTHETIC1234567890abcdef"
+SECRET_WXID = "wxid_" + "syntheticuser12345"
+SECRET_GROUP = "9999999999" + "@chatroom"
+SECRET_IP = "100.64." + "9.9"
+SECRET_PHONE = "13800138000"
+SENSITIVE = (SECRET_KEY, SECRET_WXID, SECRET_GROUP, SECRET_IP, SECRET_PHONE)
 
 
 class ScriptedProvider:
@@ -54,6 +63,37 @@ class ScriptedProvider:
         if isinstance(item, Exception):
             raise item
         return item if isinstance(item, LLMResponse) else LLMResponse(content=str(item))
+
+
+class BlockingProvider:
+    """Provider that blocks inside `chat` so tests can commit /forget or stop concurrently."""
+
+    def __init__(self, content: str, started: threading.Event, release: threading.Event) -> None:
+        self.content = content
+        self.started = started
+        self.release = release
+        self.calls: list[dict[str, Any]] = []
+
+    def chat(
+        self,
+        *,
+        instructions: str,
+        messages: Sequence[dict[str, Any]],
+        tools: Sequence[dict[str, Any]] = (),
+        timeout_s: float = 40.0,
+        session_key: str = "",
+    ) -> LLMResponse:
+        self.calls.append(
+            {
+                "instructions": instructions,
+                "messages": list(messages),
+                "tools": list(tools),
+                "session_key": session_key,
+            }
+        )
+        self.started.set()
+        self.release.wait(timeout=5.0)
+        return LLMResponse(content=self.content)
 
 
 def _insert_msg(
@@ -119,9 +159,38 @@ def _make_runtime(
     return rt, prov
 
 
-def test_schema_consolidation_and_watermark_are_idempotent(tmp_path: Path) -> None:
-    from wechat_agent.memory.consolidator import run_memory_consolidation
+def _asset_text(db: Database, scope_id: str) -> str:
+    with db.read() as conn:
+        chunks: list[str] = []
+        for row in conn.execute(
+            "SELECT summary FROM episode_summaries WHERE scope_id = ?", (scope_id,)
+        ).fetchall():
+            chunks.append(str(row["summary"]))
+        for row in conn.execute(
+            "SELECT display_name, profile_text FROM member_profiles WHERE scope_id = ?",
+            (scope_id,),
+        ).fetchall():
+            chunks.append(str(row["display_name"]))
+            chunks.append(str(row["profile_text"]))
+        for row in conn.execute(
+            "SELECT situation, style FROM expression_styles WHERE scope_id = ?", (scope_id,)
+        ).fetchall():
+            chunks.append(str(row["situation"]))
+            chunks.append(str(row["style"]))
+    return "\n".join(chunks)
 
+
+def _make_scope(db: Database, scope_id: str, conversation_id: str) -> Scope:
+    scope = Scope("group", scope_id, conversation_id, display_name="合成测试群")
+    with db.transaction() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO scopes (scope_id, scope_type, conversation_id, display_name, updated_at) VALUES (?, 'group', ?, '合成测试群', ?)",
+            (scope_id, conversation_id, 1000.0),
+        )
+    return scope
+
+
+def test_schema_consolidation_and_watermark_are_idempotent(tmp_path: Path) -> None:
     db_path = tmp_path / "agent.db"
     db = Database(db_path)
     with db.read() as conn:
@@ -146,13 +215,13 @@ def test_schema_consolidation_and_watermark_are_idempotent(tmp_path: Path) -> No
                         "display_name": "A",
                         "profile_text": "喜欢户外爬山",
                         "familiarity": 2,
-                        "source_event_ids": ["evt-1"],
+                        "source_event_ids": ["E1"],
                     }
                 ],
                 styles=[
-                    {"situation": "约活动", "style": "短句直接约时间", "source_event_ids": ["evt-1", "evt-2"]}
+                    {"situation": "约活动", "style": "短句直接约时间", "source_event_ids": ["E1", "E2"]}
                 ],
-                sources=["evt-1", "evt-2"],
+                sources=["E1", "E2"],
             )
         ]
     )
@@ -162,6 +231,10 @@ def test_schema_consolidation_and_watermark_are_idempotent(tmp_path: Path) -> No
     assert res["ok"] is True
     assert res["processed"] == 2 and res["llm_calls"] == 1
     assert res["watermark"] == 2
+
+    prompt = json.dumps(provider.calls[0]["messages"], ensure_ascii=False)
+    assert "[E1]" in prompt and "evt-1" not in prompt
+    assert provider.calls[0]["session_key"] == "consolidation"
 
     with db.read() as conn:
         assert conn.execute("SELECT COUNT(*) FROM episode_summaries WHERE scope_id = ?", (G1,)).fetchone()[0] == 1
@@ -192,8 +265,6 @@ def test_schema_consolidation_and_watermark_are_idempotent(tmp_path: Path) -> No
 
 
 def test_consolidation_is_strictly_scope_isolated(tmp_path: Path) -> None:
-    from wechat_agent.memory.consolidator import run_memory_consolidation
-
     db = Database(tmp_path / "agent.db")
     # Same sender id and same message shape in two different groups.
     _insert_msg(db, scope_id=G1, event_id="a1", sender_id="u_shared", sender_name="合成测试用户 A", content="A 群聊咖啡")
@@ -202,13 +273,13 @@ def test_consolidation_is_strictly_scope_isolated(tmp_path: Path) -> None:
         [
             _payload(
                 summary="A 群聊咖啡",
-                profiles=[{"subject": "UserA", "profile_text": "A 群喜欢咖啡", "source_event_ids": ["a1"]}],
-                sources=["a1"],
+                profiles=[{"subject": "UserA", "profile_text": "A 群喜欢咖啡", "source_event_ids": ["E1"]}],
+                sources=["E1"],
             ),
             _payload(
                 summary="B 群聊清茶",
-                profiles=[{"subject": "UserA", "profile_text": "B 群喜欢清茶", "source_event_ids": ["b1"]}],
-                sources=["b1"],
+                profiles=[{"subject": "UserA", "profile_text": "B 群喜欢清茶", "source_event_ids": ["E1"]}],
+                sources=["E1"],
             ),
         ]
     )
@@ -226,26 +297,88 @@ def test_consolidation_is_strictly_scope_isolated(tmp_path: Path) -> None:
     assert hot1 is not None and "咖啡" in hot1.content and "清茶" not in hot1.content
     assert hot2 is not None and "清茶" in hot2.content and "咖啡" not in hot2.content
 
-    # Prompt text never contains raw group ids or account ids.
+    # Prompt text never contains raw group ids, account ids, or raw event ids.
     prompt = json.dumps(provider.calls[0]["messages"], ensure_ascii=False)
     assert "g1@chatroom" not in prompt and "u_shared" not in prompt
-    assert "UserA" in prompt
+    assert "a1" not in prompt
+    assert "UserA" in prompt and "[E1]" in prompt
+    assert all(call["session_key"] == "consolidation" for call in provider.calls)
+    db.close()
+
+
+def test_consolidation_redacts_sensitive_content_in_prompt_and_assets(tmp_path: Path) -> None:
+    db = Database(tmp_path / "agent.db")
+    _make_scope(db, G1, "g1@chatroom")
+    with db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO known_members (scope_id, user_id, display_name, aliases_json, last_seen_at) VALUES (?, 'u1', '合成测试用户 A', '[]', 1000)",
+            (G1,),
+        )
+    raw = (
+        f"密钥 {SECRET_KEY} 账号 {SECRET_WXID} 群 {SECRET_GROUP} "
+        f"IP {SECRET_IP} 电话 {SECRET_PHONE} 昵称 合成测试用户 A"
+    )
+    _insert_msg(db, scope_id=G1, event_id="evt-secret-1", sender_id="u1", sender_name="合成测试用户 A", content=raw)
+
+    leaky = (
+        f"泄露 {SECRET_KEY} {SECRET_WXID} {SECRET_GROUP} {SECRET_IP} "
+        f"{SECRET_PHONE} 合成测试用户 A"
+    )
+    provider = ScriptedProvider(
+        [
+            _payload(
+                summary=leaky,
+                profiles=[
+                    {
+                        "subject": "UserA",
+                        "display_name": "合成测试用户 A",
+                        "profile_text": leaky,
+                        "source_event_ids": ["E1"],
+                    }
+                ],
+                styles=[{"situation": "合成情境", "style": leaky, "source_event_ids": ["E1"]}],
+                sources=["E1"],
+            )
+        ]
+    )
+    res = run_memory_consolidation(db, provider, G1, max_messages=20, max_chars=4000, timeout_s=5)
+    assert res["ok"] is True
+
+    prompt = json.dumps(provider.calls[0]["messages"], ensure_ascii=False)
+    for value in SENSITIVE:
+        assert value not in prompt
+        assert value not in provider.calls[0]["instructions"]
+    assert "合成测试用户 A" not in prompt
+    assert "evt-secret-1" not in prompt
+    for marker in ("[REDACTED_KEY]", "[REDACTED_WXID]", "[REDACTED_GROUP]", "[REDACTED_IP]", "[REDACTED_PHONE]", "[群友]"):
+        assert marker in prompt
+    assert provider.calls[0]["session_key"] == "consolidation"
+
+    assets = _asset_text(db, G1)
+    for value in SENSITIVE:
+        assert value not in assets
+    for marker in ("[REDACTED_KEY]", "[REDACTED_WXID]", "[REDACTED_GROUP]", "[REDACTED_IP]", "[REDACTED_PHONE]"):
+        assert marker in assets
+
+    hot = build_hot_memory_section(db, G1, "u1", "你好")
+    assert hot is not None
+    for value in SENSITIVE:
+        assert value not in hot.content
+    assert "[REDACTED_KEY]" in hot.content
     db.close()
 
 
 def test_forget_purges_derived_assets_and_blocks_resurrection(tmp_path: Path) -> None:
-    from wechat_agent.memory.consolidator import run_memory_consolidation
-
     db = Database(tmp_path / "agent.db")
-    scope = Scope("group", G1, "g1@chatroom")
+    scope = _make_scope(db, G1, "g1@chatroom")
     _insert_msg(db, scope_id=G1, event_id="evt-r1", sender_id="u1", sender_name="合成测试用户 A", content="秘密暗号是蓝莓派")
     provider = ScriptedProvider(
         [
             _payload(
                 summary="关于蓝莓派的私密事件",
-                profiles=[{"subject": "UserA", "profile_text": "暗号是蓝莓派", "source_event_ids": ["evt-r1"]}],
-                styles=[{"situation": "对暗号", "style": "只说蓝莓派", "source_event_ids": ["evt-r1"]}],
-                sources=["evt-r1"],
+                profiles=[{"subject": "UserA", "profile_text": "暗号是蓝莓派", "source_event_ids": ["E1"]}],
+                styles=[{"situation": "对暗号", "style": "只说蓝莓派", "source_event_ids": ["E1"]}],
+                sources=["E1"],
             )
         ]
     )
@@ -282,10 +415,10 @@ def test_forget_purges_derived_assets_and_blocks_resurrection(tmp_path: Path) ->
                     {
                         "subject": "UserA",
                         "profile_text": "新画像公开内容",
-                        "source_event_ids": ["evt-r1", "evt-r2"],
+                        "source_event_ids": ["E1", "evt-r1"],
                     }
                 ],
-                sources=["evt-r1", "evt-r2"],
+                sources=["E1", "evt-r1"],
             )
         ]
     )
@@ -305,9 +438,125 @@ def test_forget_purges_derived_assets_and_blocks_resurrection(tmp_path: Path) ->
     db.close()
 
 
-def test_invalid_json_and_provider_failure_fail_closed_without_watermark(tmp_path: Path) -> None:
-    from wechat_agent.memory.consolidator import run_memory_consolidation
+def test_concurrent_forget_during_provider_call_prevents_resurrection(tmp_path: Path) -> None:
+    db = Database(tmp_path / "agent.db")
+    scope = _make_scope(db, G1, "g1@chatroom")
+    _insert_msg(db, scope_id=G1, event_id="evt-1", sender_id="u1", sender_name="合成测试用户 A", content="秘密暗号蓝莓派")
+    _insert_msg(db, scope_id=G1, event_id="evt-2", sender_id="u2", sender_name="合成测试用户 B", content="公开内容")
+    mem = ScopedMemory(db, scope)
+    item = mem.add("暗号蓝莓派", subject_id="u1", category="member_trait", source_event_id="evt-1")
 
+    started = threading.Event()
+    release = threading.Event()
+    content = _payload(
+        summary="合并摘要",
+        profiles=[{"subject": "UserA", "profile_text": "合并画像", "source_event_ids": ["E1", "E2"]}],
+        sources=["E1", "E2"],
+    )
+    provider = BlockingProvider(content, started, release)
+    result: dict[str, Any] = {}
+
+    def _run() -> None:
+        result.update(
+            run_memory_consolidation(db, provider, G1, max_messages=20, max_chars=4000, timeout_s=5)
+        )
+
+    worker = threading.Thread(target=_run)
+    worker.start()
+    assert started.wait(timeout=2.0)
+    ok, _ = mem.forget(item.id)
+    assert ok
+    release.set()
+    worker.join(timeout=5.0)
+    assert not worker.is_alive()
+
+    assert result["ok"] is False and result["reason"] == "source_forgotten"
+    with db.read() as conn:
+        for table in ("episode_summaries", "member_profiles", "expression_styles", "derived_sources"):
+            assert conn.execute(f"SELECT COUNT(*) FROM {table} WHERE scope_id = ?", (G1,)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM consolidation_watermarks WHERE scope_id = ?", (G1,)).fetchone()[0] == 0
+
+    # Retry sees only evt-2 (evt-1 is filtered by the tombstone) and succeeds cleanly.
+    retry = ScriptedProvider([_payload(summary="公开摘要", sources=["E1"])])
+    res2 = run_memory_consolidation(db, retry, G1, max_messages=20, max_chars=4000, timeout_s=5)
+    assert res2["ok"] is True and res2["watermark"] == 2
+    prompt2 = json.dumps(retry.calls[0]["messages"], ensure_ascii=False)
+    assert "蓝莓派" not in prompt2 and "公开内容" in prompt2
+    with db.read() as conn:
+        derived = {str(r["source_event_id"]) for r in conn.execute("SELECT source_event_id FROM derived_sources WHERE scope_id = ?", (G1,))}
+        assert derived == {"evt-2"}
+    db.close()
+
+
+def test_profile_update_relinks_sources_and_keeps_cumulative_text(tmp_path: Path) -> None:
+    db = Database(tmp_path / "agent.db")
+    scope = _make_scope(db, G1, "g1@chatroom")
+    _insert_msg(db, scope_id=G1, event_id="evt-a", sender_id="u1", sender_name="合成测试用户 A", content="甲")
+    first = ScriptedProvider(
+        [
+            _payload(
+                profiles=[{"subject": "UserA", "profile_text": "喜欢咖啡", "source_event_ids": ["E1"]}],
+                styles=[{"situation": "聊饮料", "style": "用短句", "source_event_ids": ["E1"]}],
+            )
+        ]
+    )
+    assert run_memory_consolidation(db, first, G1, max_messages=20, max_chars=4000, timeout_s=5)["ok"]
+
+    _insert_msg(db, scope_id=G1, event_id="evt-b", sender_id="u1", sender_name="合成测试用户 A", content="乙")
+    second = ScriptedProvider(
+        [
+            _payload(
+                profiles=[{"subject": "UserA", "profile_text": "喜欢清茶", "source_event_ids": ["E1"]}],
+                styles=[{"situation": "聊饮料", "style": "用短句", "source_event_ids": ["E1"]}],
+            )
+        ]
+    )
+    assert run_memory_consolidation(db, second, G1, max_messages=20, max_chars=4000, timeout_s=5)["ok"]
+
+    with db.read() as conn:
+        profile = conn.execute("SELECT profile_text FROM member_profiles WHERE scope_id = ? AND subject_id = 'u1'", (G1,)).fetchone()
+        assert "咖啡" in profile["profile_text"] and "清茶" in profile["profile_text"]
+        links = {
+            str(r["source_event_id"])
+            for r in conn.execute(
+                "SELECT source_event_id FROM derived_sources WHERE scope_id = ? AND asset_type = 'profile' AND asset_id = 'u1'",
+                (G1,),
+            )
+        }
+        assert links == {"evt-b"}
+        style_links = {
+            str(r["source_event_id"])
+            for r in conn.execute(
+                "SELECT source_event_id FROM derived_sources WHERE scope_id = ? AND asset_type = 'style'",
+                (G1,),
+            )
+        }
+        assert style_links == {"evt-b"}
+
+    # Updating relinked the profile, so forgetting the old source must not delete it.
+    mem = ScopedMemory(db, scope)
+    item = mem.add("旧画像来源", subject_id="u1", category="member_trait", source_event_id="evt-a")
+    ok, _ = mem.forget(item.id)
+    assert ok
+    with db.read() as conn:
+        profile = conn.execute("SELECT profile_text FROM member_profiles WHERE scope_id = ? AND subject_id = 'u1'", (G1,)).fetchone()
+        assert profile is not None and "清茶" in profile["profile_text"]
+        links = {
+            str(r["source_event_id"])
+            for r in conn.execute(
+                "SELECT source_event_id FROM derived_sources WHERE scope_id = ? AND asset_type = 'profile'",
+                (G1,),
+            )
+        }
+        assert links == {"evt-b"}
+        style = conn.execute(
+            "SELECT style FROM expression_styles WHERE scope_id = ?", (G1,)
+        ).fetchone()
+        assert style is not None and style["style"] == "用短句"
+    db.close()
+
+
+def test_invalid_json_and_provider_failure_fail_closed_without_watermark(tmp_path: Path) -> None:
     db = Database(tmp_path / "agent.db")
     _insert_msg(db, scope_id=G1, event_id="evt-1", sender_id="u1", sender_name="合成测试用户 A", content="你好")
 
@@ -324,7 +573,7 @@ def test_invalid_json_and_provider_failure_fail_closed_without_watermark(tmp_pat
     with db.read() as conn:
         assert conn.execute("SELECT COUNT(*) FROM episode_summaries WHERE scope_id = ?", (G1,)).fetchone()[0] == 0
 
-    good = ScriptedProvider([_payload(summary="重试成功", sources=["evt-1"])])
+    good = ScriptedProvider([_payload(summary="重试成功", sources=["E1"])])
     res3 = run_memory_consolidation(db, good, G1, max_messages=20, max_chars=4000, timeout_s=5)
     assert res3["ok"] is True
     with db.read() as conn:
@@ -333,28 +582,53 @@ def test_invalid_json_and_provider_failure_fail_closed_without_watermark(tmp_pat
     db.close()
 
 
+def test_empty_or_incomplete_payload_fails_closed_without_watermark(tmp_path: Path) -> None:
+    db = Database(tmp_path / "agent.db")
+    _insert_msg(db, scope_id=G1, event_id="evt-1", sender_id="u1", sender_name="合成测试用户 A", content="你好")
+
+    cases = [
+        ("{}", "invalid_payload"),
+        ('{"episode": null}', "invalid_payload"),
+        ('{"episode": null, "profiles": [], "styles": []}', "empty_payload"),
+        ('{"episode": {"summary": "x", "source_event_ids": []}, "profiles": [], "styles": []}', "empty_payload"),
+        ('{"episode": null, "profiles": [{"subject": "UserA", "profile_text": "x", "source_event_ids": ["EVIL"]}], "styles": []}', "empty_payload"),
+    ]
+    for content, reason in cases:
+        res = run_memory_consolidation(
+            db, ScriptedProvider([content]), G1, max_messages=20, max_chars=4000, timeout_s=5
+        )
+        assert res["ok"] is False and res["reason"] == reason
+        with db.read() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM consolidation_watermarks WHERE scope_id = ?", (G1,)).fetchone()[0] == 0
+
+    good = ScriptedProvider([_payload(summary="重试成功", sources=["E1"])])
+    res = run_memory_consolidation(db, good, G1, max_messages=20, max_chars=4000, timeout_s=5)
+    assert res["ok"] is True
+    db.close()
+
+
 def test_hot_context_is_bounded_scope_isolated_and_rendered_as_untrusted(tmp_path: Path) -> None:
     db = Database(tmp_path / "agent.db")
     with db.transaction() as conn:
         conn.execute(
             "INSERT INTO member_profiles (scope_id, subject_id, display_name, profile_text, familiarity, source_event_ids_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (G1, "u1", "合成测试用户 A", "喜欢周末爬山，说话简短", 2, "[]", 1000.0),
+            (G1, "u1", "合成测试用户 A", "喜欢周末爬山，说话简短", 2, '["evt-ok"]', 1000.0),
         )
         conn.execute(
             "INSERT INTO member_profiles (scope_id, subject_id, display_name, profile_text, familiarity, source_event_ids_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (G2, "u1", "合成测试用户 A", "另一个群的清茶画像", 2, "[]", 1000.0),
+            (G2, "u1", "合成测试用户 A", "另一个群的清茶画像", 2, '["evt-ok2"]', 1000.0),
         )
         conn.execute(
             "INSERT INTO episode_summaries (scope_id, period_start, period_end, summary, source_event_ids_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (G1, 900.0, 1000.0, "周末一起爬山", "[]", 1000.0, 1000.0),
+            (G1, 900.0, 1000.0, "周末一起爬山", '["evt-ok"]', 1000.0, 1000.0),
         )
         conn.execute(
             "INSERT INTO expression_styles (scope_id, situation, style, source_event_ids_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (G1, "打游戏", "用短句吐槽再接梗", "[]", 1000.0, 1000.0),
+            (G1, "打游戏", "用短句吐槽再接梗", '["evt-ok"]', 1000.0, 1000.0),
         )
         conn.execute(
             "INSERT INTO expression_styles (scope_id, situation, style, source_event_ids_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (G1, "约吃饭", "直接报时间地点", "[]", 900.0, 900.0),
+            (G1, "约吃饭", "直接报时间地点", '["evt-ok"]', 900.0, 900.0),
         )
 
     section = build_hot_memory_section(db, G1, "u1", "今晚打游戏吗")
@@ -389,13 +663,53 @@ def test_hot_context_is_bounded_scope_isolated_and_rendered_as_untrusted(tmp_pat
     db.close()
 
 
+def test_hot_context_excludes_tombstoned_assets(tmp_path: Path) -> None:
+    db = Database(tmp_path / "agent.db")
+    with db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO member_profiles (scope_id, subject_id, display_name, profile_text, familiarity, source_event_ids_json, updated_at) VALUES (?, 'u1', '合成测试用户 A', '危险画像', 1, '[\"evt-danger\"]', 1000)",
+            (G1,),
+        )
+        conn.execute(
+            "INSERT INTO episode_summaries (scope_id, period_start, period_end, summary, source_event_ids_json, created_at, updated_at) VALUES (?, 1, 2, '危险事件', '[\"evt-danger\"]', 2, 2)",
+            (G1,),
+        )
+        conn.execute(
+            "INSERT INTO episode_summaries (scope_id, period_start, period_end, summary, source_event_ids_json, created_at, updated_at) VALUES (?, 3, 4, '安全事件', '[\"evt-safe\"]', 4, 4)",
+            (G1,),
+        )
+        conn.execute(
+            "INSERT INTO expression_styles (scope_id, situation, style, source_event_ids_json, created_at, updated_at) VALUES (?, '安全情境', '安全风格', '[\"evt-safe\"]', 4, 4)",
+            (G1,),
+        )
+        conn.execute(
+            "INSERT INTO forgotten_sources (scope_id, source_event_id, forgotten_at) VALUES (?, 'evt-danger', 5)",
+            (G1,),
+        )
+        # A scope where every asset is tombstoned must yield no section at all.
+        conn.execute(
+            "INSERT INTO member_profiles (scope_id, subject_id, display_name, profile_text, familiarity, source_event_ids_json, updated_at) VALUES (?, 'u9', '合成测试用户 B', '危险画像', 1, '[\"evt-bad\"]', 1)",
+            (G2,),
+        )
+        conn.execute(
+            "INSERT INTO forgotten_sources (scope_id, source_event_id, forgotten_at) VALUES (?, 'evt-bad', 2)",
+            (G2,),
+        )
+
+    section = build_hot_memory_section(db, G1, "u1", "安全情境")
+    assert section is not None
+    assert "危险" not in section.content and "安全" in section.content
+    assert build_hot_memory_section(db, G2, "u9", "你好") is None
+    db.close()
+
+
 def test_session_injects_hot_context_as_untrusted_user_message(tmp_path: Path) -> None:
     rt, provider = _make_runtime(tmp_path)
     rt.set_group_enabled("g1@chatroom", True, display_name="合成测试群")
     with rt.db.transaction() as conn:
         conn.execute(
             "INSERT INTO member_profiles (scope_id, subject_id, display_name, profile_text, familiarity, source_event_ids_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (G1, "u1", "合成测试用户 A", "说话喜欢用短句", 2, "[]", 1000.0),
+            (G1, "u1", "合成测试用户 A", "说话喜欢用短句", 2, '["evt-hot"]', 1000.0),
         )
     rt.handle_event(
         InboundEvent("hot-1", "g1@chatroom", True, "u1", "合成测试用户 A", "@测试助手 你好", True)
@@ -442,6 +756,57 @@ def test_scheduler_consolidation_is_nonblocking_and_single_flight(tmp_path: Path
     release.set()
     sched.stop()
     assert sched.stopping is True
+    db.close()
+
+
+def test_scheduler_stop_abandons_inflight_consolidation_without_writes(tmp_path: Path) -> None:
+    db = Database(tmp_path / "agent.db")
+    _insert_msg(db, scope_id=G1, event_id="evt-1", sender_id="u1", sender_name="合成测试用户 A", content="你好")
+    started = threading.Event()
+    release = threading.Event()
+    provider = BlockingProvider(_payload(summary="不应写入", sources=["E1"]), started, release)
+    results: list[dict[str, Any]] = []
+    sched_ref: list[BackgroundScheduler] = []
+
+    def _callback() -> None:
+        sched = sched_ref[0]
+        results.append(
+            run_memory_consolidation(
+                db,
+                provider,
+                G1,
+                max_messages=20,
+                max_chars=4000,
+                timeout_s=5,
+                should_stop=lambda: sched.stopping,
+            )
+        )
+
+    sched = BackgroundScheduler(
+        db=db,
+        on_outbound_added=lambda: None,
+        on_consolidation_due=_callback,
+        consolidation_interval_s=0.001,
+        consolidation_join_timeout_s=0.2,
+        interval_s=3600.0,
+    )
+    sched_ref.append(sched)
+    sched._last_consolidation_ts = 0.0
+    sched.tick_once()
+    assert started.wait(timeout=2.0)
+
+    t0 = time.monotonic()
+    sched.stop()
+    assert time.monotonic() - t0 < 1.0
+    release.set()
+    thread = sched._consolidation_thread
+    if thread is not None:
+        thread.join(timeout=5.0)
+
+    assert results and results[0]["ok"] is False and results[0]["reason"] == "stopped"
+    with db.read() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM episode_summaries WHERE scope_id = ?", (G1,)).fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM consolidation_watermarks WHERE scope_id = ?", (G1,)).fetchone()[0] == 0
     db.close()
 
 

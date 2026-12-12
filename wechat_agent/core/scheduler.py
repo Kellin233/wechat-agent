@@ -154,7 +154,8 @@ class BackgroundScheduler:
 
     def stop(self) -> None:
         self._stop.set()
-        thread = self._consolidation_thread
+        with self._consolidation_lock:
+            thread = self._consolidation_thread
         if thread is not None and thread.is_alive():
             thread.join(timeout=self._consolidation_join_timeout_s)
 
@@ -178,7 +179,8 @@ class BackgroundScheduler:
             if self._on_consolidation_due is not None and not self._stop.is_set():
                 self._on_consolidation_due()
         except Exception as exc:  # noqa: BLE001 - background task must never crash the ticker
-            print(f"[scheduler:consolidation-err] {exc!r}", flush=True)
+            # Never log provider payloads or raw identifiers.
+            print(f"[scheduler:consolidation-err] {type(exc).__name__}", flush=True)
         finally:
             with self._consolidation_lock:
                 if self._consolidation_thread is threading.current_thread():

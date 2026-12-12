@@ -2340,6 +2340,7 @@ class SessionRuntime:
                     max_messages=200,
                     max_chars=12000,
                     timeout_s=60.0,
+                    should_stop=lambda: self.scheduler.stopping,
                 )
             except Exception as exc:  # noqa: BLE001 - one bad scope must not stop the batch
                 # Never log raw scope/conversation identifiers.
