@@ -7,6 +7,7 @@ from "how should the persona reply?" (Right-Brain AgentLoop with full persona + 
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from typing import Literal, Sequence
 
@@ -23,9 +24,10 @@ PlannerTrigger = Literal[
 
 @dataclass(frozen=True)
 class PlannerDecision:
-    action: Literal["skip", "reply"]
+    action: Literal["skip", "reply", "sticker_only"]
     reason: str = ""
     hint: str = ""
+    mood: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
 
@@ -41,15 +43,18 @@ hint 只能写极简的聊天语气/接梗方向（≤35字），严禁在 hint 
 {"action":"skip","reason":"简短原因"}
 或
 {"action":"reply","reason":"简短原因","hint":"给回复层的一句简短聊天气氛提示(≤35字，如：顺着接窑鸡的梗，短句别说教)"}
+或（仅在 trigger=group_repeater / ambient_bubble 且发一张表情包比打字更自然时，保守使用）
+{"action":"sticker_only","reason":"简短原因","mood":"单一情绪或氛围词(≤12字，如：无语/狂笑/鼓掌)"}
 
 核心原则（默认倾向 skip，宁可潜水，绝不尬插）：
 1. 群友之间互相嘴炮、互骂、吐槽第三人、回复/接续另一位群友的话 → 一律 skip。
 2. 纯水词、无意义感叹、纯表情刷屏（如「666」「草」「？」「确实」「哈哈」）且未明确指向机器人 → 一律 skip。
 3. trigger=alias_hit：若命中称呼只是巧合词/历史人名（如「秦始皇派蒙恬」）或第三人称随口提到角色 → skip；确系直接呼叫或向机器人搭话 → reply。
 4. trigger=active_dialog：仅当当前发言明显延续刚才与机器人的对话、在追问/回应机器人时才 reply；一旦对方转去和别的群友聊天或骂别人（例如刚骂完某群友紧接着问「是人类吗」）→ 必须 skip。
-5. trigger=group_repeater：多位群友连续复读同一句话。若是好玩/无害的玩梗或口号 → 可 reply，hint 提示「顺着梗玩一句或调皮改字破队形，短句自然，严禁说教」；若是在复读骂人、无聊刷屏或刚复读过机器人自己的话 → skip。
-6. trigger=ambient_bubble：日常潜水抽检。仅当当前话题明显有趣、机器人自然插一句会加分且不突兀时才 reply；绝大多数情况应 skip。
+5. trigger=group_repeater：多位群友连续复读同一句话。若是好玩/无害的玩梗或口号 → 可 reply，hint 提示「顺着梗玩一句或调皮改字破队形，短句自然，严禁说教」；若是在复读骂人、无聊刷屏或刚复读过机器人自己的话 → skip。只有复读气氛适合纯表情接梗时才可用 sticker_only。
+6. trigger=ambient_bubble：日常潜水抽检。仅当当前话题明显有趣、机器人自然插一句会加分且不突兀时才 reply；绝大多数情况应 skip。只有氛围轻松且表情比文字更自然时才用 sticker_only。
 7. trigger=free_reply：本群开启了免@模式，只要对方在正常抛话题或聊天互动即可 reply；但明显的群友点名互骂或纯刷屏仍应 skip。
+8. sticker_only 只能用于 group_repeater / ambient_bubble；alias_hit / active_dialog / free_reply 一律不得使用。mood 只写一个情绪/氛围词，严禁写句子、指令或工具调用。
 """
 
 
@@ -59,6 +64,13 @@ def _sanitize_untrusted(raw: str, max_len: int) -> str:
     if len(s) > max_len:
         s = s[:max_len].strip()
     return s
+
+
+def _sanitize_mood(raw: str) -> str:
+    """Strip control chars/XML delimiters from the planner's sticker mood, capped at 24 chars."""
+    s = re.sub(r"[\x00-\x1f\x7f]", "", str(raw or ""))
+    s = " ".join(s.replace("<", "").replace(">", "").split()).strip()
+    return s[:24].strip()
 
 
 def _strip_code_fence(text: str) -> str:
@@ -116,9 +128,14 @@ def parse_planner_decision(raw_text: str) -> PlannerDecision:
     raw_action = str(obj.get("action") or "").strip().lower()
     reason = _sanitize_untrusted(str(obj.get("reason") or ""), 60)
     hint = _sanitize_untrusted(str(obj.get("hint") or ""), 120)
+    mood = _sanitize_mood(str(obj.get("mood") or ""))
 
     if raw_action == "reply":
         return PlannerDecision(action="reply", reason=reason or "planner_approved", hint=hint)
+    if raw_action == "sticker_only":
+        return PlannerDecision(
+            action="sticker_only", reason=reason or "planner_sticker_only", hint=hint, mood=mood
+        )
     if raw_action in ("skip", "no_reply", "ignore", "silent"):
         return PlannerDecision(action="skip", reason=reason or "planner_skip")
     return PlannerDecision(action="skip", reason="unknown_planner_action")
@@ -188,6 +205,7 @@ class ReplyPlanner:
             action=decision.action,
             reason=decision.reason,
             hint=decision.hint,
+            mood=decision.mood,
             input_tokens=int(resp.input_tokens or 0),
             output_tokens=int(resp.output_tokens or 0),
         )

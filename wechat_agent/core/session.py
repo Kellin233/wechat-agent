@@ -51,7 +51,12 @@ from wechat_agent.rsi.diagnosis import EvolutionDraftStore, run_diagnosis_batch
 from wechat_agent.rsi.lessons import LessonStore, detect_feedback_signal
 from wechat_agent.storage.db import Database
 from wechat_agent.tools.games import build_soup_context_section
-from wechat_agent.tools.stickers import consume_pending_sticker_upload
+from wechat_agent.tools.stickers import (
+    STICKER_ANTI_REPEAT_WINDOW_S,
+    consume_pending_sticker_upload,
+    record_sticker_usage,
+    resolve_sticker_selection,
+)
 from wechat_agent.tools.web import build_auto_url_reply, extract_urls, save_last_share
 from wechat_agent.types import Actor, InboundEvent, MediaAttachment, OutboundItem, Scope
 
@@ -779,6 +784,7 @@ class SessionRuntime:
         outbound_ids: Sequence[str],
         outbound_items: Sequence[OutboundItem] = (),
         account_id: str = "",
+        media_summary: str = "",
     ) -> None:
         """Persist bot's own reply into Silver (`normalized_messages`) and legacy `group_messages`."""
         now = time.time()
@@ -809,7 +815,7 @@ class SessionRuntime:
                 mentioned_user_ids_json, media_id, media_path, media_mime, media_summary,
                 outbound_command_id, source_time, created_at, parser_version
             )
-            VALUES (?, ?, ?, '', 'bot', ?, 1, ?, ?, '', '', '', '[]', ?, ?, ?, '', ?, ?, ?, ?)
+            VALUES (?, ?, ?, '', 'bot', ?, 1, ?, ?, '', '', '', '[]', ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 bot_event_id,
@@ -821,6 +827,7 @@ class SessionRuntime:
                 media_id,
                 media_path,
                 media_mime,
+                media_summary,
                 out_cid,
                 now,
                 now,
@@ -1677,6 +1684,134 @@ class SessionRuntime:
                         trigger=planner_trigger,
                         timeout_s=min(15.0, float(self.config.turn_timeout_s)),
                     )
+                    # sticker_only is a Left-Brain action that bypasses ContextBuilder/AgentLoop
+                    # entirely: at most one image is dispatched, and only for proactive triggers.
+                    if planner_decision.action == "sticker_only":
+                        sticker_selection = None
+                        no_match_reason = "sticker_only_disallowed"
+                        if planner_trigger in ("group_repeater", "ambient_bubble"):
+                            no_match_reason = "sticker_only_no_match"
+                            sticker_selection = resolve_sticker_selection(
+                                db=self.db,
+                                stickers_root=self.config.stickers_dir,
+                                persona=persona,
+                                scope_id=scope.scope_id,
+                                query=planner_decision.mood or planner_decision.hint or clean_text,
+                                now=time.time(),
+                                window_s=STICKER_ANTI_REPEAT_WINDOW_S,
+                            )
+                        if sticker_selection is None:
+                            if claimed_group_prompt:
+                                self._release_group_prompt(
+                                    scope.scope_id, actor.user_id, claimed_prompt_text
+                                )
+                            with self.db.transaction() as conn:
+                                now_d = time.time()
+                                conn.execute(
+                                    "UPDATE inbox_tasks SET status = 'done', error = ?, updated_at = ? WHERE task_id = ?",
+                                    (no_match_reason, now_d, task_id),
+                                )
+                                for btid in batched_task_ids:
+                                    conn.execute(
+                                        "UPDATE inbox_tasks SET status = 'done', error = 'batched_single_flight', updated_at = ? WHERE task_id = ?",
+                                        (now_d, btid),
+                                    )
+                            return ProcessOutcome(
+                                accepted=True,
+                                ambient_only=True,
+                                reason=no_match_reason,
+                                input_tokens=planner_decision.input_tokens,
+                                output_tokens=planner_decision.output_tokens,
+                            )
+
+                        # Consume deferred group quota exactly once for the emitted image.
+                        if defer_rate_consume:
+                            allowed_rl2, rl_reason2 = self._check_group_rate_limit(
+                                scope.scope_id, actor, consume=True
+                            )
+                            if not allowed_rl2:
+                                if claimed_group_prompt:
+                                    self._release_group_prompt(
+                                        scope.scope_id, actor.user_id, claimed_prompt_text
+                                    )
+                                with self.db.transaction() as conn:
+                                    now_d = time.time()
+                                    conn.execute(
+                                        "UPDATE inbox_tasks SET status = 'dropped', error = ?, updated_at = ? WHERE task_id = ?",
+                                        (rl_reason2, now_d, task_id),
+                                    )
+                                    for btid in batched_task_ids:
+                                        conn.execute(
+                                            "UPDATE inbox_tasks SET status = 'pending', error = '', updated_at = ? WHERE task_id = ? AND status = 'claimed'",
+                                            (now_d, btid),
+                                        )
+                                return ProcessOutcome(
+                                    accepted=True,
+                                    rate_limited=True,
+                                    reason=rl_reason2,
+                                    input_tokens=planner_decision.input_tokens,
+                                    output_tokens=planner_decision.output_tokens,
+                                )
+
+                        sticker_item = OutboundItem(
+                            kind="image",
+                            media_url=f"/wechat/agent/stickers/{sticker_selection.pack}/{sticker_selection.path.name}",
+                            media_file=f"{sticker_selection.pack}_{sticker_selection.path.name}",
+                        )
+                        sticker_summary = (
+                            sticker_selection.caption
+                            or "、".join(sticker_selection.emotion_tags)
+                            or sticker_selection.path.stem
+                        )
+                        with self.db.transaction() as conn:
+                            out_ids = self._enqueue_outbound_in_tx(
+                                conn,
+                                conversation_id=scope.conversation_id,
+                                items=(sticker_item,),
+                            )
+                            self._record_bot_silver_in_tx(
+                                conn,
+                                scope=scope,
+                                event_id=event.event_id,
+                                persona=persona,
+                                text="",
+                                outbound_ids=out_ids,
+                                outbound_items=(sticker_item,),
+                                account_id=event.account_id,
+                                media_summary=sticker_summary,
+                            )
+                            record_sticker_usage(
+                                self.db, sticker_selection.sticker_id, scope.scope_id
+                            )
+                            now_d = time.time()
+                            conn.execute(
+                                "UPDATE inbox_tasks SET status = 'done', updated_at = ? WHERE task_id = ?",
+                                (now_d, task_id),
+                            )
+                            for btid in batched_task_ids:
+                                conn.execute(
+                                    "UPDATE inbox_tasks SET status = 'done', error = 'batched_single_flight', updated_at = ? WHERE task_id = ?",
+                                    (now_d, btid),
+                                )
+                        now_done = time.time()
+                        with self._rate_lock:
+                            self._last_bot_reply_at[scope.scope_id] = now_done
+                            self._ambient_since_probe[scope.scope_id] = 0
+                            if planner_trigger in ("group_repeater", "ambient_bubble"):
+                                self._last_proactive_reply_at[scope.scope_id] = now_done
+                            else:
+                                self._active_dialog_until[(scope.scope_id, actor.user_id)] = (
+                                    now_done + float(self.config.in_dialog_window_s)
+                                )
+                        self._notify_outbound()
+                        return ProcessOutcome(
+                            accepted=True,
+                            outbound_ids=tuple(out_ids),
+                            reason="sticker_only",
+                            input_tokens=planner_decision.input_tokens,
+                            output_tokens=planner_decision.output_tokens,
+                        )
+
                     if planner_decision.action != "reply":
                         if claimed_group_prompt:
                             self._release_group_prompt(scope.scope_id, actor.user_id, claimed_prompt_text)

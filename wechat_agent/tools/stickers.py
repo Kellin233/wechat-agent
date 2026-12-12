@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import re
 import shutil
+import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
 from wechat_agent.storage.db import Database
@@ -16,6 +19,298 @@ from wechat_agent.types import OutboundItem, ToolResult
 
 _IMG_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
 _SAFE_TAG_RE = re.compile(r"[^\w\u4e00-\u9fff-]+")
+_TOKEN_SPLIT_RE = re.compile(r"[^\w\u4e00-\u9fff]+")
+STICKER_ANTI_REPEAT_WINDOW_S = 1800.0
+
+
+@dataclass(frozen=True)
+class StickerSelection:
+    pack: str
+    path: Path
+    sticker_id: str
+    emotion_tags: tuple[str, ...]
+    caption: str
+    score: int
+    last_used_at: float = 0.0
+
+
+def sticker_id_for(pack: str, filename: str) -> str:
+    """Stable asset id derived only from pack + filename (never scope/user data)."""
+    return hashlib.sha1(f"{pack}/{filename}".encode("utf-8")).hexdigest()[:16]
+
+
+def _tokens(text: str) -> set[str]:
+    return {t.lower() for t in _TOKEN_SPLIT_RE.split(text or "") if t}
+
+
+def _default_tags(path: Path, pack: str) -> list[str]:
+    tags: list[str] = []
+    for raw in (path.stem.split("_", 1)[0], pack):
+        tag = sanitize_tag(raw)
+        if tag and tag not in tags:
+            tags.append(tag)
+    return tags
+
+
+def _rel_path_for(stickers_root: Path, pack: str, path: Path) -> str | None:
+    """Whitelist a sticker path: it must be a real file directly under `<root>/<pack>`."""
+    try:
+        base = (stickers_root / pack).resolve()
+        target = path.resolve()
+    except OSError:
+        return None
+    if not target.is_file() or target.parent != base:
+        return None
+    return f"{pack}/{target.name}"
+
+
+def _run_captioner(
+    captioner: Callable[[Path], tuple[list[str], str]],
+    path: Path,
+    timeout_s: float,
+) -> tuple[list[str], str] | None:
+    """Run an optional visual captioner without ever blocking asset ingestion."""
+    result: dict[str, Any] = {}
+
+    def _worker() -> None:
+        try:
+            result["value"] = captioner(path)
+        except BaseException as exc:  # noqa: BLE001 - fall back to filename tags
+            result["error"] = exc
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    thread.join(max(0.0, float(timeout_s)))
+    if thread.is_alive() or "error" in result or "value" not in result:
+        return None
+    value = result["value"]
+    if not isinstance(value, tuple) or len(value) != 2:
+        return None
+    raw_tags, raw_caption = value
+    if isinstance(raw_tags, str):
+        raw_tags = [raw_tags]
+    tags = [t for t in (sanitize_tag(str(x)) for x in (raw_tags or [])) if t]
+    return tags, str(raw_caption or "")[:200]
+
+
+def index_sticker(
+    db: Database,
+    stickers_root: Path,
+    *,
+    pack: str,
+    path: Path,
+    captioner: Callable[[Path], tuple[list[str], str]] | None = None,
+    captioner_timeout_s: float = 2.0,
+) -> str | None:
+    """Upsert one sticker's asset metadata (persona-shared; never scope-specific)."""
+    rel_path = _rel_path_for(stickers_root, pack, path)
+    if rel_path is None:
+        return None
+    tags = _default_tags(path, pack)
+    caption = ""
+    if captioner is not None:
+        captioned = _run_captioner(captioner, path, captioner_timeout_s)
+        if captioned is not None:
+            extra_tags, caption = captioned
+            for tag in extra_tags:
+                if tag not in tags:
+                    tags.append(tag)
+    sticker_id = sticker_id_for(pack, path.name)
+    now = time.time()
+    with db.transaction() as conn:
+        conn.execute(
+            "DELETE FROM sticker_index WHERE rel_path = ? AND sticker_id != ?",
+            (rel_path, sticker_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO sticker_index (sticker_id, pack, rel_path, emotion_tags, caption, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(sticker_id) DO UPDATE SET
+                pack = excluded.pack,
+                rel_path = excluded.rel_path,
+                emotion_tags = excluded.emotion_tags,
+                caption = excluded.caption
+            """,
+            (sticker_id, pack, rel_path, json.dumps(tags, ensure_ascii=False), caption, now),
+        )
+    return sticker_id
+
+
+def _persona_files(stickers_root: Path, persona: str) -> list[tuple[str, Path]]:
+    files: list[tuple[str, Path]] = []
+    for pack in dict.fromkeys((persona, "common")):
+        pack_dir = stickers_root / pack
+        if not pack_dir.is_dir():
+            continue
+        for p in sorted(pack_dir.iterdir()):
+            if p.is_file() and p.suffix.lower() in _IMG_EXTS:
+                files.append((pack, p))
+    return files
+
+
+def _indexed_candidates(db: Database, stickers_root: Path, persona: str) -> list[tuple[Path, dict[str, Any]]]:
+    out: list[tuple[Path, dict[str, Any]]] = []
+    for pack, path in _persona_files(stickers_root, persona):
+        rel_path = f"{pack}/{path.name}"
+        with db.read() as conn:
+            row = conn.execute(
+                "SELECT sticker_id, pack, rel_path, emotion_tags, caption FROM sticker_index WHERE rel_path = ?",
+                (rel_path,),
+            ).fetchone()
+        if row is None:
+            if index_sticker(db, stickers_root, pack=pack, path=path) is None:
+                continue
+            with db.read() as conn:
+                row = conn.execute(
+                    "SELECT sticker_id, pack, rel_path, emotion_tags, caption FROM sticker_index WHERE rel_path = ?",
+                    (rel_path,),
+                ).fetchone()
+        if row is not None:
+            out.append((path, dict(row)))
+    return out
+
+
+def _load_usage(db: Database, scope_id: str, sticker_ids: list[str]) -> dict[str, float]:
+    if not sticker_ids:
+        return {}
+    placeholders = ",".join("?" for _ in sticker_ids)
+    with db.read() as conn:
+        rows = conn.execute(
+            f"SELECT sticker_id, last_used_at FROM sticker_usage WHERE scope_id = ? AND sticker_id IN ({placeholders})",
+            (scope_id, *sticker_ids),
+        ).fetchall()
+    return {str(r["sticker_id"]): float(r["last_used_at"] or 0.0) for r in rows}
+
+
+def _score_sticker(row: dict[str, Any], query: str, filename: str) -> int:
+    q = sanitize_tag(query)
+    if not q:
+        return 0
+    try:
+        tags = [sanitize_tag(str(t)) for t in json.loads(row.get("emotion_tags") or "[]")]
+    except Exception:
+        tags = []
+    tags = [t for t in tags if t]
+    score = 0
+    if q in tags:
+        score = 3
+    else:
+        for tag in tags:
+            if q in tag or tag in q:
+                score = 2
+                break
+    haystack = f"{row.get('caption') or ''} {filename}".strip().lower()
+    if q.lower() in haystack:
+        score = max(score, 1)
+    elif _tokens(q) & _tokens(haystack):
+        score = max(score, 1)
+    return score
+
+
+def _rank_stickers(
+    db: Database,
+    stickers_root: Path,
+    persona: str,
+    scope_id: str,
+    query: str,
+) -> list[StickerSelection]:
+    candidates = _indexed_candidates(db, stickers_root, persona)
+    usage = _load_usage(db, scope_id, [str(row["sticker_id"]) for _, row in candidates])
+    ranked: list[StickerSelection] = []
+    for path, row in candidates:
+        score = _score_sticker(row, query, path.stem)
+        if score <= 0:
+            continue
+        sticker_id = str(row["sticker_id"])
+        try:
+            tags = tuple(
+                t for t in (sanitize_tag(str(x)) for x in json.loads(row.get("emotion_tags") or "[]")) if t
+            )
+        except Exception:
+            tags = ()
+        ranked.append(
+            StickerSelection(
+                pack=str(row["pack"]),
+                path=path,
+                sticker_id=sticker_id,
+                emotion_tags=tags,
+                caption=str(row.get("caption") or ""),
+                score=score,
+                last_used_at=usage.get(sticker_id, 0.0),
+            )
+        )
+    ranked.sort(key=lambda s: (-s.score, s.last_used_at, s.sticker_id))
+    return ranked
+
+
+def _pick_state(
+    db: Database,
+    stickers_root: Path,
+    persona: str,
+    scope_id: str,
+    query: str,
+    now: float,
+    window_s: float,
+) -> tuple[StickerSelection | None, bool]:
+    ranked = _rank_stickers(db, stickers_root, persona, scope_id, query)
+    if not ranked:
+        return None, False
+    cutoff = now - float(window_s)
+    for selection in ranked:
+        if window_s <= 0 or selection.last_used_at <= 0 or selection.last_used_at < cutoff:
+            return selection, True
+    return None, True
+
+
+def resolve_sticker_selection(
+    db: Database,
+    stickers_root: Path,
+    persona: str,
+    scope_id: str,
+    query: str,
+    now: float | None = None,
+    window_s: float = STICKER_ANTI_REPEAT_WINDOW_S,
+) -> StickerSelection | None:
+    """Pick a semantically matching sticker not recently sent in this scope."""
+    now = time.time() if now is None else float(now)
+    return _pick_state(db, stickers_root, persona, scope_id, query, now, window_s)[0]
+
+
+def pick_sticker_semantic(
+    db: Database,
+    stickers_root: Path,
+    persona: str,
+    scope_id: str,
+    query: str,
+    now: float | None = None,
+    window_s: float = STICKER_ANTI_REPEAT_WINDOW_S,
+) -> tuple[str, Path] | None:
+    selection = resolve_sticker_selection(
+        db, stickers_root, persona, scope_id, query, now=now, window_s=window_s
+    )
+    return (selection.pack, selection.path) if selection is not None else None
+
+
+def record_sticker_usage(
+    db: Database,
+    sticker_id: str,
+    scope_id: str,
+    now: float | None = None,
+) -> None:
+    """Atomically bump this scope's usage counter; never touches other scopes."""
+    now = time.time() if now is None else float(now)
+    with db.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO sticker_usage (sticker_id, scope_id, usage_count, last_used_at)
+            VALUES (?, ?, 1, ?)
+            ON CONFLICT(sticker_id, scope_id) DO UPDATE SET
+                usage_count = sticker_usage.usage_count + 1,
+                last_used_at = excluded.last_used_at
+            """,
+            (sticker_id, scope_id, now),
+        )
 
 
 def sanitize_tag(tag: str) -> str:
@@ -97,6 +392,10 @@ def consume_pending_sticker_upload(
     fname = f"{tag}{ext}" if not existing else f"{tag}_{len(existing) + 1}{ext}"
     dst = pack_dir / fname
     shutil.copy2(src_image_path, dst)
+    try:
+        index_sticker(db, stickers_root, pack=persona, path=dst)
+    except Exception:
+        pass  # Ingestion must never fail because metadata indexing failed.
     return tag, dst
 
 
@@ -119,16 +418,53 @@ def _h_list_stickers(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
 def _h_send_sticker(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     tag = str(args.get("tag") or ctx.raw_args).strip()
     persona = _current_persona(ctx)
-    catalog = list_persona_stickers(_stickers_root(ctx), persona)
-    avail = sorted(catalog.keys())
+    root = _stickers_root(ctx)
+    avail = sorted(list_persona_stickers(root, persona).keys())
     if not tag:
         if not avail:
             msg = f"人设「{persona}」还没有表情包。"
         else:
             msg = f"可用表情包标签：{', '.join(avail)}"
         return ToolResult(ok=True, data={"persona": persona, "tags": avail}, display_text=msg, llm_summary=msg)
-    picked = pick_sticker(_stickers_root(ctx), persona, tag)
-    if picked is None:
+
+    scope_id = ctx.scope.scope_id
+    now = time.time()
+    selection, had_match = _pick_state(
+        ctx.db, root, persona, scope_id, tag, now, STICKER_ANTI_REPEAT_WINDOW_S
+    )
+    if selection is None and not had_match:
+        # Backward-compatible fallback for rows/files not yet indexed.
+        legacy = pick_sticker(root, persona, tag)
+        if legacy is not None:
+            pack, path = legacy
+            sticker_id = index_sticker(ctx.db, root, pack=pack, path=path) or sticker_id_for(
+                pack, path.name
+            )
+            used = _load_usage(ctx.db, scope_id, [sticker_id]).get(sticker_id, 0.0)
+            if (
+                STICKER_ANTI_REPEAT_WINDOW_S <= 0
+                or used <= 0
+                or used < now - STICKER_ANTI_REPEAT_WINDOW_S
+            ):
+                selection = StickerSelection(
+                    pack=pack,
+                    path=path,
+                    sticker_id=sticker_id,
+                    emotion_tags=tuple(_default_tags(path, pack)),
+                    caption="",
+                    score=1,
+                    last_used_at=used,
+                )
+            else:
+                had_match = True
+    if selection is None:
+        if had_match:
+            return ToolResult(
+                ok=False,
+                display_text="这张表情包刚发过，换个情绪或等一会儿再发吧。",
+                llm_summary="该表情在 30 分钟内已经发过，请改发文字或换一个标签。",
+                error="sticker_recently_sent",
+            )
         avail_note = f"；可用标签：{', '.join(avail)}" if avail else "（当前表情库为空）"
         return ToolResult(
             ok=False,
@@ -136,17 +472,23 @@ def _h_send_sticker(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             llm_summary=f"未找到标签「{tag}」对应的表情包{avail_note}",
             error="sticker_not_found",
         )
-    pack, path = picked
+    record_sticker_usage(ctx.db, selection.sticker_id, scope_id, now=now)
     item = OutboundItem(
         kind="image",
-        media_url=f"/wechat/agent/stickers/{pack}/{path.name}",
-        media_file=f"{pack}_{path.name}",
+        media_url=f"/wechat/agent/stickers/{selection.pack}/{selection.path.name}",
+        media_file=f"{selection.pack}_{selection.path.name}",
     )
     return ToolResult(
         ok=True,
-        data={"pack": pack, "file": path.name, "tag": tag},
+        data={
+            "pack": selection.pack,
+            "file": selection.path.name,
+            "tag": tag,
+            "sticker_id": selection.sticker_id,
+            "tags": list(selection.emotion_tags),
+        },
         display_text="",
-        llm_summary=f"已附带发送「{tag}」表情包（{pack}/{path.name}）",
+        llm_summary=f"已附带发送「{tag}」表情包（{selection.pack}/{selection.path.name}）",
         outbound_media=(item,),
     )
 
