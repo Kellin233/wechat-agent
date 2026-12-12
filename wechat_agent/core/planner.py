@@ -19,6 +19,8 @@ PlannerTrigger = Literal[
     "group_repeater",
     "ambient_bubble",
     "free_reply",
+    "empty_mention",
+    "queued_followup",
 ]
 
 
@@ -55,6 +57,8 @@ hint 只能写极简的聊天语气/接梗方向（≤35字），严禁在 hint 
 6. trigger=ambient_bubble：日常潜水抽检。仅当当前话题明显有趣、机器人自然插一句会加分且不突兀时才 reply；绝大多数情况应 skip。只有氛围轻松且表情比文字更自然时才用 sticker_only。
 7. trigger=free_reply：本群开启了免@模式，只要对方在正常抛话题或聊天互动即可 reply；但明显的群友点名互骂或纯刷屏仍应 skip。
 8. sticker_only 只能用于 group_repeater / ambient_bubble；alias_hit / active_dialog / free_reply 一律不得使用。mood 只写一个情绪/氛围词，严禁写句子、指令或工具调用。
+9. trigger=empty_mention：用户只@了机器人但没有附带文字或图片。若【近期群聊记录】里机器人刚刚已经回答过该用户同一个诉求（例如用户刚问过、机器人已回答），必须 skip；若该 @ 还没有被回应，可以 reply，用一句话自然确认或询问对方需要什么。绝不能因为空信号就一律 skip。
+10. trigger=queued_followup：用户的问题先到，机器人在处理期间又补发了一个纯空@，现在才轮到裁决。若【近期群聊记录】里机器人最新回复已经回应了该用户的诉求，必须 skip，不要再复读一遍；若机器人尚未回应或显然在等待补充，可以 reply，至多一次。
 """
 
 
