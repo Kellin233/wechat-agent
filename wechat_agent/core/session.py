@@ -78,6 +78,8 @@ _PLANNER_TRIGGER_RANK: dict[str | None, int] = {
     "free_reply": 3,
     "group_repeater": 4,
     "ambient_bubble": 5,
+    "empty_mention": 6,
+    "queued_followup": 7,
 }
 
 
@@ -153,6 +155,16 @@ def matches_candidate_terms(text: str, terms: Sequence[str]) -> bool:
     if not s:
         return False
     return any(t.lower() in s for t in terms if t)
+
+
+@dataclass
+class _EmptyMentionBuffer:
+    """Same-sender follow-ups that arrive after a pure (text-less) @ mention."""
+
+    texts: list[str] = field(default_factory=list)
+    media: list[Any] = field(default_factory=list)
+    first_at: float = 0.0
+    last_at: float = 0.0
 
 
 @dataclass
@@ -284,6 +296,9 @@ class SessionRuntime:
         # Per-(scope_id, sender_id) burst coalescing buffers
         self._burst_cond = threading.Condition()
         self._burst_buffers: dict[tuple[str, str], _BurstBuffer] = {}
+        # Dedicated pure-empty-@ debounce state (independent of global burst settings)
+        self._empty_mention_cond = threading.Condition()
+        self._empty_mention_buffers: dict[tuple[str, str], _EmptyMentionBuffer] = {}
         self._self_nick: str = ""
         # Round-robin cursor so groups beyond `consolidation_max_groups` are not starved.
         self._consolidation_cursor: int = 0
@@ -295,6 +310,19 @@ class SessionRuntime:
                 lock = threading.RLock()
                 self._scope_locks[scope_id] = lock
             return lock
+
+    def _bot_replied_since(self, scope_id: str, since_ts: float) -> bool:
+        """True when this scope has a bot Silver row created at/after `since_ts`."""
+        with self.db.read() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM normalized_messages
+                WHERE scope_id = ? AND is_bot = 1 AND created_at >= ?
+                LIMIT 1
+                """,
+                (scope_id, float(since_ts)),
+            ).fetchone()
+        return row is not None
 
     def get_or_create_scope(
         self,
@@ -884,6 +912,7 @@ class SessionRuntime:
         refer_is_bot: bool = False
         learned_quote_alias: tuple[str, str] | None = None
         normalized_event_text: str = event.text
+        enriched_media: tuple[MediaAttachment, ...] = ()
 
         # Step 1: Atomic Bronze (Raw) + Silver (normalized_messages) persistence + routing prefilter
         with self.db.transaction() as conn:
@@ -1089,6 +1118,7 @@ class SessionRuntime:
             matched = self.registry.match_command(clean_text)
 
             # Empty explicit @ mention: pass directly to Agent with recent context (no hardcoded drop!)
+            is_pure_empty_mention = False
             if (
                 scope.scope_type == "group"
                 and event.mentioned
@@ -1098,6 +1128,8 @@ class SessionRuntime:
                 and refer_media_att is None
             ):
                 clean_text = "[单独@了你，没有附带额外文字，请结合上方近期群聊记录、刚发的图片或链接自然回应]"
+                # A text quote is still content-bearing and must keep its existing direct path.
+                is_pure_empty_mention = not refer_summary
 
             # Stale offline backlog guard: uses `source_time` so old re-delivered events never trigger
             is_stale_event = bool(
@@ -1123,6 +1155,28 @@ class SessionRuntime:
                     self._repeater_state.pop(scope.scope_id, None)
                     self._ambient_since_probe[scope.scope_id] = 0
             elif scope.scope_type == "group" and not explicit_direct:
+                # Issue #7: a same-sender text/image follow-up arriving while a bare @ is
+                # still inside its dedicated debounce window belongs to that single turn,
+                # never to a separate ambient/probe path.
+                if not is_stale_event:
+                    folded_into_empty = False
+                    with self._empty_mention_cond:
+                        buf_e = self._empty_mention_buffers.get((scope.scope_id, actor.user_id))
+                        if buf_e is not None:
+                            if clean_text:
+                                buf_e.texts.append(clean_text)
+                            if enriched_media:
+                                buf_e.media.extend(enriched_media)
+                            buf_e.last_at = time.monotonic()
+                            self._empty_mention_cond.notify_all()
+                            folded_into_empty = True
+                    if folded_into_empty:
+                        return ProcessOutcome(
+                            accepted=True,
+                            ambient_only=True,
+                            reason="coalesced_into_empty_mention",
+                        )
+
                 gs = self._group_settings(scope.scope_id)
                 now_rt = time.time()
 
@@ -1233,6 +1287,7 @@ class SessionRuntime:
                             "is_special": auto_url is not None or planner_trigger in ("group_repeater", "ambient_bubble"),
                             "has_media": bool(event.media) or refer_media_att is not None,
                             "has_refer": bool(refer_summary),
+                            "empty_mention": is_pure_empty_mention,
                             "allow_semantic_skip": allow_semantic_skip,
                             "planner_trigger": planner_trigger or "",
                         },
@@ -1248,6 +1303,79 @@ class SessionRuntime:
         event_direct = bool(event.mentioned or refer_is_bot)
         coalesced_mentioned = event_direct
         coalesced_co_senders: list[str] = [actor.display_name]
+
+        # Step 1.4: Pure empty-@ dedicated debounce, independent of the global burst settings.
+        # The empty @ waits up to min(burst_max_wait_s, max(burst_quiet_s, empty_mention_quiet_s))
+        # for same-sender text/media, then either merges them into one direct turn or (when no
+        # content arrived) hands the bare @ to ReplyPlanner with empty_mention.
+        empty_debounce_handled = False
+        empty_debounce_no_content = False
+        empty_bkey = (scope.scope_id, actor.user_id)
+        if is_pure_empty_mention:
+            t_mono_e = time.monotonic()
+            with self._empty_mention_cond:
+                existing_e = self._empty_mention_buffers.get(empty_bkey)
+                if existing_e is not None:
+                    existing_e.last_at = t_mono_e
+                    self._empty_mention_cond.notify_all()
+                    joined_existing = True
+                else:
+                    self._empty_mention_buffers[empty_bkey] = _EmptyMentionBuffer(
+                        first_at=t_mono_e, last_at=t_mono_e
+                    )
+                    joined_existing = False
+            if joined_existing:
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        "UPDATE inbox_tasks SET status = 'done', error = ?, updated_at = ? WHERE task_id = ?",
+                        ("coalesced_into_empty_mention", time.time(), task_id),
+                    )
+                return ProcessOutcome(
+                    accepted=True,
+                    ambient_only=True,
+                    reason="coalesced_into_empty_mention",
+                )
+
+            quiet_s = max(
+                0.05,
+                min(
+                    max(0.05, float(self.config.burst_max_wait_s)),
+                    max(
+                        float(self.config.burst_quiet_s),
+                        float(self.config.empty_mention_quiet_s),
+                    ),
+                ),
+            )
+            max_wait_s = max(quiet_s, float(self.config.burst_max_wait_s))
+            with self._empty_mention_cond:
+                buf_e = self._empty_mention_buffers.get(empty_bkey)
+                while buf_e is not None:
+                    cur = time.monotonic()
+                    quiet_rem = (buf_e.last_at + quiet_s) - cur
+                    cap_rem = (buf_e.first_at + max_wait_s) - cur
+                    wait_for = min(quiet_rem, cap_rem)
+                    if wait_for <= 0.0:
+                        break
+                    self._empty_mention_cond.wait(timeout=wait_for)
+                    buf_e = self._empty_mention_buffers.get(empty_bkey)
+                drained_e = self._empty_mention_buffers.pop(empty_bkey, buf_e)
+            empty_debounce_handled = True
+            follow_texts = [t for t in (drained_e.texts if drained_e else []) if t]
+            follow_media = list(drained_e.media if drained_e else [])
+            if follow_texts or follow_media:
+                merged_empty_text = _merge_burst_texts(follow_texts)
+                if merged_empty_text:
+                    clean_text = merged_empty_text
+                coalesced_media = follow_media
+                coalesced_mentioned = True
+                allow_semantic_skip = False
+                planner_trigger = None
+            else:
+                empty_debounce_no_content = True
+                coalesced_mentioned = True
+                allow_semantic_skip = True
+                planner_trigger = "empty_mention"
+
         claimed_group_prompt = False
         claimed_prompt_text = ""
         prompt_dedup_eligible = bool(
@@ -1260,7 +1388,8 @@ class SessionRuntime:
             and self.config.group_prompt_dedup_window_s > 0
         )
         if (
-            self.config.burst_quiet_s > 0
+            not empty_debounce_handled
+            and self.config.burst_quiet_s > 0
             and matched is None
             and auto_url is None
             and planner_trigger not in ("group_repeater", "ambient_bubble")
@@ -1375,7 +1504,7 @@ class SessionRuntime:
             planner_trigger = None if (coalesced_mentioned or not allow_semantic_skip) else drained.planner_trigger
             if drained.co_senders:
                 coalesced_co_senders = list(drained.co_senders)
-        elif prompt_dedup_eligible:
+        elif not empty_debounce_handled and prompt_dedup_eligible:
             if self._claim_or_dedup_group_prompt(scope.scope_id, actor.user_id, clean_text):
                 with self.db.transaction() as conn:
                     conn.execute(
@@ -1433,6 +1562,18 @@ class SessionRuntime:
 
             # Preserve Step 1 normalized/empty-@/quote text and Step 1.5 burst-merged text
             matched = self.registry.match_command(clean_text)
+
+            # A bare @ that survived the dedicated debounce is always semantic-gated. If a bot
+            # reply landed after this event was received, it waited behind a turn: label the
+            # signal queued_followup so the planner can skip a duplicate answer. Otherwise a
+            # plain empty_mention may still reply (never silently dropped).
+            if empty_debounce_no_content and scope.scope_type == "group" and matched is None:
+                planner_trigger = (
+                    "queued_followup"
+                    if self._bot_replied_since(scope.scope_id, now)
+                    else "empty_mention"
+                )
+                allow_semantic_skip = True
 
             # Rate-limit check BEFORE expensive command or LLM execution.
             # For planner-gated probes, check read-only here and consume quota ONLY if planner approves.
@@ -1623,6 +1764,7 @@ class SessionRuntime:
                         if (
                             qp.get("is_command")
                             or qp.get("is_special")
+                            or qp.get("empty_mention")
                             or qp.get("has_media")
                             or qp.get("has_refer")
                             or bool(qp.get("allow_semantic_skip")) != bool(allow_semantic_skip)

@@ -340,6 +340,7 @@ def test_output_dedup_empty_mention_filler_and_unlimited_rate(tmp_path: Path) ->
         group_cooldown_s=0.0,
         group_hourly_cap=0,
         output_dedup_window_s=45.0,
+        empty_mention_quiet_s=0.01,
     )
     db = Database(cfg.db_path)
     scripted = [
@@ -358,17 +359,30 @@ def test_output_dedup_empty_mention_filler_and_unlimited_rate(tmp_path: Path) ->
             self.calls += 1
             return LLMResponse(content=txt)
 
+    class _PlannerProvider:
+        def __init__(self) -> None:
+            self.calls: list[Any] = []
+
+        def chat(self, **kwargs: Any) -> LLMResponse:
+            self.calls.append(kwargs)
+            return LLMResponse(content='{"action":"reply","reason":"empty_mention_unanswered","hint":"简短回应"}')
+
     prov = _SeqProvider()
+    planner = _PlannerProvider()
     reg = ToolRegistry()
     register_builtin_tools(reg, personas_dir=personas_dir, default_persona="assistant")
-    rt = SessionRuntime(config=cfg, db=db, provider=prov, registry=reg)
+    rt = SessionRuntime(
+        config=cfg, db=db, provider=prov, registry=reg, planner_provider=planner
+    )
     rt.sync_heartbeat(startup=True, self_nick="星际派蒙")
     rt.set_group_enabled("grp@chatroom", True, display_name="测试群")
 
-    # 1. Empty @ mention is NOT dropped — it enters AgentLoop with recent context prompt
+    # 1. Empty @ mention is NOT dropped — it is semantically gated by Left-Brain, then AgentLoop.
     empty_at = rt.handle_event(InboundEvent("e-0", "grp@chatroom", True, "u1", "Dave", "@星际派蒙", True))
     assert empty_at.reason == "agent_replied" and len(empty_at.outbound_ids) == 1
     assert prov.calls == 1
+    assert len(planner.calls) == 1
+    assert "触发信号：empty_mention" in str(planner.calls[0]["messages"][-1]["content"])
 
     # 2. Exact duplicate & near-duplicate outbound replies within 45s are suppressed (even for different prompts)
     o2 = rt.handle_event(InboundEvent("e-2", "grp@chatroom", True, "u2", "Bob", "@星际派蒙 介绍一下你自己", True))

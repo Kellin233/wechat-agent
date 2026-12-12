@@ -54,6 +54,7 @@ class AgentConfig:
     command_lease_s: float = 25.0
     burst_quiet_s: float = 0.0
     burst_max_wait_s: float = 4.0
+    empty_mention_quiet_s: float = 2.5
     stale_event_s: float = 0.0
     output_dedup_window_s: float = 45.0
     group_prompt_dedup_window_s: float = 15.0
@@ -116,6 +117,7 @@ class AgentConfig:
             command_lease_s=float(os.getenv("AGENT_COMMAND_LEASE_S", "25")),
             burst_quiet_s=float(os.getenv("AGENT_BURST_QUIET_S", "0")),
             burst_max_wait_s=float(os.getenv("AGENT_BURST_MAX_WAIT_S", "4")),
+            empty_mention_quiet_s=float(os.getenv("AGENT_EMPTY_MENTION_QUIET_S", "2.5")),
             stale_event_s=float(os.getenv("AGENT_STALE_EVENT_S", "0")),
             output_dedup_window_s=float(os.getenv("AGENT_OUTPUT_DEDUP_WINDOW_S", "45")),
             group_prompt_dedup_window_s=float(os.getenv("AGENT_GROUP_PROMPT_DEDUP_WINDOW_S", "15")),
