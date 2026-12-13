@@ -73,6 +73,11 @@ class AgentConfig:
     double_reply_window_s: float = 10.0
     consolidation_interval_s: float = 21600.0
     consolidation_max_groups: int = 5
+    sandbox_bay_url: str = ""
+    sandbox_bay_token: str = ""
+    sandbox_profile: str = "python-default"
+    sandbox_ttl_s: int = 900
+    sandbox_timeout_s: int = 20
 
     @property
     def db_path(self) -> Path:
@@ -151,4 +156,9 @@ class AgentConfig:
                 os.getenv("AGENT_CONSOLIDATION_INTERVAL_S", "3600")
             ),
             consolidation_max_groups=int(os.getenv("AGENT_CONSOLIDATION_MAX_GROUPS", "5")),
+            sandbox_bay_url=os.getenv("SANDBOX_BAY_URL", "").strip().rstrip("/"),
+            sandbox_bay_token=os.getenv("SANDBOX_BAY_TOKEN", "").strip(),
+            sandbox_profile=os.getenv("SANDBOX_PROFILE", "python-default").strip() or "python-default",
+            sandbox_ttl_s=max(60, int(os.getenv("SANDBOX_TTL_S", "900"))),
+            sandbox_timeout_s=min(60, max(1, int(os.getenv("SANDBOX_TIMEOUT_S", "20")))),
         )

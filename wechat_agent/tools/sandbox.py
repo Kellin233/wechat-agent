@@ -1,0 +1,599 @@
+"""Isolated code execution tool backed by Shipyard Neo Bay API v1.
+
+Design & Security Invariants:
+- Skill-scoped (`skill_scoped=True`, mounted via `skills/code_sandbox.md`) so the 8
+  always-on core LLM verbs stay untouched on normal chat turns.
+- Strict per-scope isolation: each `scope_id` owns its own Shipyard Sandbox instance;
+  sandboxes are never shared across groups or DMs.
+- Scope-locked media input: optional `input_media_id` is resolved strictly inside
+  `ctx.scope.scope_id` before uploading to `/workspace/input.<ext>`.
+- Automatic image delivery: Base64 PNG outputs from IPython (`plt.show()`) and optional
+  `output_files` under `/workspace` are saved into `ctx.config.media_dir` and attached as
+  `OutboundItem(kind="image")` for direct WeChat delivery.
+- Never leaks internal endpoint URLs or bearer tokens in user/LLM-facing errors.
+"""
+
+from __future__ import annotations
+
+import base64
+import posixpath
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from wechat_agent.core.preprocess import resolve_safe_media_path
+from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
+from wechat_agent.types import OutboundItem, ToolResult
+
+MAX_OUTPUT_CHARS = 3500
+MAX_IMAGES = 4
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+ALLOWED_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
+
+
+def _truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
+    raw = text.strip()
+    if len(raw) <= limit:
+        return raw
+    return raw[:limit] + f"\n...(输出已截断，共 {len(raw)} 字)"
+
+
+def _validate_rel_workspace_path(path: str) -> str | None:
+    """Return a clean relative path under /workspace, or None if invalid/escaping."""
+    raw = str(path or "").strip().replace("\\", "/")
+    if not raw or "\x00" in raw or raw.startswith("/"):
+        return None
+    norm = posixpath.normpath(raw)
+    if norm in (".", "..") or norm.startswith("../") or norm.startswith("/"):
+        return None
+    return norm
+
+
+class _ScopeSandboxPool:
+    """In-memory per-scope Shipyard Sandbox cache (thread-safe, strictly scope-locked)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        # scope_id -> (sandbox_id, expires_at_monotonic)
+        self._entries: dict[str, tuple[str, float]] = {}
+
+    def get(self, scope_id: str) -> str | None:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._entries.get(scope_id)
+            if entry is None:
+                return None
+            sbx_id, exp = entry
+            if now >= exp:
+                self._entries.pop(scope_id, None)
+                return None
+            return sbx_id
+
+    def set(self, scope_id: str, sandbox_id: str, ttl_s: int) -> None:
+        # Leave a 30s safety margin before Bay's actual TTL expiry
+        exp = time.monotonic() + max(30, ttl_s - 30)
+        with self._lock:
+            self._entries[scope_id] = (sandbox_id, exp)
+
+    def clear(self, scope_id: str) -> str | None:
+        with self._lock:
+            entry = self._entries.pop(scope_id, None)
+            return entry[0] if entry else None
+
+
+_SANDBOX_POOL = _ScopeSandboxPool()
+
+
+def _bay_headers(token: str) -> dict[str, str]:
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def _create_sandbox(
+    client: httpx.Client,
+    *,
+    base_url: str,
+    token: str,
+    profile: str,
+    ttl_s: int,
+) -> str:
+    resp = client.post(
+        f"{base_url}/v1/sandboxes",
+        headers=_bay_headers(token),
+        json={"profile": profile, "ttl": ttl_s},
+        timeout=30.0,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    sbx_id = str(payload.get("id") or "").strip()
+    if not sbx_id:
+        raise RuntimeError("Bay returned empty sandbox id")
+    return sbx_id
+
+
+def _delete_sandbox_best_effort(
+    client: httpx.Client,
+    *,
+    base_url: str,
+    token: str,
+    sandbox_id: str,
+) -> None:
+    try:
+        client.delete(
+            f"{base_url}/v1/sandboxes/{sandbox_id}",
+            headers=_bay_headers(token),
+            timeout=10.0,
+        )
+    except Exception:
+        pass
+
+
+def _resolve_scope_media(ctx: ToolContext, media_id: str) -> Path | None:
+    """Resolve a stored media file strictly within `ctx.scope.scope_id`."""
+    if ctx.config is None or ctx.db is None or not media_id:
+        return None
+    with ctx.db.read() as conn:
+        row = conn.execute(
+            """
+            SELECT media_path FROM normalized_messages
+            WHERE scope_id = ? AND media_id = ?
+            ORDER BY id DESC LIMIT 1
+            """,
+            (ctx.scope.scope_id, media_id),
+        ).fetchone()
+    if not row or not row["media_path"]:
+        return None
+    return resolve_safe_media_path(ctx.config.media_dir, str(row["media_path"]))
+
+
+def _upload_input_media(
+    client: httpx.Client,
+    *,
+    base_url: str,
+    token: str,
+    sandbox_id: str,
+    local_path: Path,
+) -> str:
+    ext = local_path.suffix.lower()
+    if ext not in ALLOWED_IMAGE_EXTS:
+        ext = ".png"
+    target_rel = f"input{ext}"
+    with local_path.open("rb") as fh:
+        resp = client.post(
+            f"{base_url}/v1/sandboxes/{sandbox_id}/filesystem/upload",
+            headers=_bay_headers(token),
+            data={"path": target_rel},
+            files={"file": (target_rel, fh, "application/octet-stream")},
+            timeout=20.0,
+        )
+    resp.raise_for_status()
+    return f"/workspace/{target_rel}"
+
+
+def _save_image_bytes(media_dir: Path, raw: bytes, ext: str = ".png") -> OutboundItem | None:
+    if not raw or len(raw) > MAX_IMAGE_BYTES:
+        return None
+    clean_ext = ext.lower() if ext.lower() in ALLOWED_IMAGE_EXTS else ".png"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    fname = f"sandbox_{uuid.uuid4().hex[:12]}{clean_ext}"
+    out_path = media_dir / fname
+    out_path.write_bytes(raw)
+    return OutboundItem(
+        kind="image",
+        media_url=f"/wechat/agent/media/{fname}",
+        media_file=fname,
+    )
+
+
+def _extract_ipython_images(payload: dict[str, Any], media_dir: Path) -> list[OutboundItem]:
+    items: list[OutboundItem] = []
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return items
+    output = data.get("output")
+    raw_images: Any = None
+    if isinstance(output, dict):
+        raw_images = output.get("images")
+    elif isinstance(data.get("images"), list):
+        raw_images = data.get("images")
+    if not isinstance(raw_images, list):
+        return items
+
+    for entry in raw_images:
+        if len(items) >= MAX_IMAGES:
+            break
+        b64_str = ""
+        ext = ".png"
+        if isinstance(entry, str):
+            b64_str = entry
+        elif isinstance(entry, dict):
+            for mime, candidate_ext in (
+                ("image/png", ".png"),
+                ("image/jpeg", ".jpg"),
+                ("image/gif", ".gif"),
+                ("image/webp", ".webp"),
+            ):
+                if isinstance(entry.get(mime), str) and entry[mime].strip():
+                    b64_str = entry[mime].strip()
+                    ext = candidate_ext
+                    break
+            if not b64_str and isinstance(entry.get("data"), str):
+                b64_str = entry["data"].strip()
+        if not b64_str:
+            continue
+        if "," in b64_str and b64_str.startswith("data:"):
+            b64_str = b64_str.split(",", 1)[1]
+        try:
+            raw = base64.b64decode(b64_str, validate=False)
+        except Exception:
+            continue
+        item = _save_image_bytes(media_dir, raw, ext=ext)
+        if item is not None:
+            items.append(item)
+    return items
+
+
+def _download_output_images(
+    client: httpx.Client,
+    *,
+    base_url: str,
+    token: str,
+    sandbox_id: str,
+    output_files: list[str],
+    media_dir: Path,
+    existing_count: int,
+) -> list[OutboundItem]:
+    items: list[OutboundItem] = []
+    for raw_path in output_files:
+        if existing_count + len(items) >= MAX_IMAGES:
+            break
+        rel = _validate_rel_workspace_path(raw_path)
+        if not rel:
+            continue
+        ext = Path(rel).suffix.lower()
+        if ext not in ALLOWED_IMAGE_EXTS:
+            continue
+        try:
+            resp = client.get(
+                f"{base_url}/v1/sandboxes/{sandbox_id}/filesystem/download",
+                headers=_bay_headers(token),
+                params={"path": rel},
+                timeout=20.0,
+            )
+            if resp.status_code != 200:
+                continue
+            item = _save_image_bytes(media_dir, resp.content, ext=ext)
+            if item is not None:
+                items.append(item)
+        except Exception:
+            continue
+    return items
+
+
+def _exec_once(
+    client: httpx.Client,
+    *,
+    base_url: str,
+    token: str,
+    sandbox_id: str,
+    language: str,
+    code: str,
+    timeout_s: int,
+) -> httpx.Response:
+    headers = _bay_headers(token)
+    http_timeout = float(timeout_s) + 15.0
+
+    if language == "python":
+        return client.post(
+            f"{base_url}/v1/sandboxes/{sandbox_id}/python/exec",
+            headers=headers,
+            json={"code": code, "timeout": timeout_s},
+            timeout=http_timeout,
+        )
+
+    if language == "javascript":
+        script_name = f"_run_{uuid.uuid4().hex[:8]}.mjs"
+        write_resp = client.put(
+            f"{base_url}/v1/sandboxes/{sandbox_id}/filesystem/files",
+            headers=headers,
+            json={"path": script_name, "content": code},
+            timeout=15.0,
+        )
+        if write_resp.status_code in (404, 409):
+            return write_resp
+        write_resp.raise_for_status()
+        return client.post(
+            f"{base_url}/v1/sandboxes/{sandbox_id}/shell/exec",
+            headers=headers,
+            json={"command": f"node {script_name}", "timeout": timeout_s},
+            timeout=http_timeout,
+        )
+
+    # shell
+    return client.post(
+        f"{base_url}/v1/sandboxes/{sandbox_id}/shell/exec",
+        headers=headers,
+        json={"command": code, "timeout": timeout_s},
+        timeout=http_timeout,
+    )
+
+
+def _h_run_code(
+    ctx: ToolContext,
+    args: dict[str, Any],
+    *,
+    http_client: httpx.Client | None = None,
+) -> ToolResult:
+    cfg = ctx.config
+    if cfg is None or not cfg.sandbox_bay_url:
+        return ToolResult(
+            ok=False,
+            display_text="代码沙箱尚未配置或未开启，暂时不能运行程序。",
+            error="sandbox_not_configured",
+        )
+
+    code = str(args.get("code") or "").strip()
+    if not code:
+        return ToolResult(
+            ok=False,
+            display_text="缺少要执行的代码内容（code）。",
+            error="missing_code",
+        )
+
+    language = str(args.get("language") or "python").strip().lower()
+    if language in ("py", "python3"):
+        language = "python"
+    elif language in ("js", "node", "nodejs"):
+        language = "javascript"
+    elif language in ("sh", "bash"):
+        language = "shell"
+    if language not in ("python", "javascript", "shell"):
+        return ToolResult(
+            ok=False,
+            display_text=f"暂不支持语言 `{language}`，支持 python / javascript / shell。",
+            error="unsupported_language",
+        )
+
+    max_timeout = max(1, min(60, int(cfg.sandbox_timeout_s)))
+    raw_timeout = args.get("timeout_s")
+    try:
+        timeout_s = max(1, min(max_timeout, int(raw_timeout))) if raw_timeout is not None else max_timeout
+    except (TypeError, ValueError):
+        timeout_s = max_timeout
+
+    reset = bool(args.get("reset", False))
+    input_media_id = str(args.get("input_media_id") or "").strip()
+    raw_out_files = args.get("output_files")
+    output_files = (
+        [str(x).strip() for x in raw_out_files if str(x).strip()]
+        if isinstance(raw_out_files, list)
+        else []
+    )
+
+    local_input_path: Path | None = None
+    if input_media_id:
+        local_input_path = _resolve_scope_media(ctx, input_media_id)
+        if local_input_path is None:
+            return ToolResult(
+                ok=False,
+                display_text=f"当前会话中未找到图片 `{input_media_id}`，无法传入沙箱。",
+                error="media_not_found_in_scope",
+            )
+
+    base_url = cfg.sandbox_bay_url.rstrip("/")
+    token = cfg.sandbox_bay_token
+    profile = cfg.sandbox_profile
+    ttl_s = max(60, int(cfg.sandbox_ttl_s))
+    scope_id = ctx.scope.scope_id
+
+    own_client = http_client is None
+    client = http_client or httpx.Client()
+    try:
+        if reset:
+            old_id = _SANDBOX_POOL.clear(scope_id)
+            if old_id:
+                _delete_sandbox_best_effort(client, base_url=base_url, token=token, sandbox_id=old_id)
+
+        sandbox_id = _SANDBOX_POOL.get(scope_id)
+        if not sandbox_id:
+            sandbox_id = _create_sandbox(
+                client, base_url=base_url, token=token, profile=profile, ttl_s=ttl_s
+            )
+            _SANDBOX_POOL.set(scope_id, sandbox_id, ttl_s)
+
+        uploaded_ws_path = ""
+        if local_input_path is not None:
+            try:
+                uploaded_ws_path = _upload_input_media(
+                    client,
+                    base_url=base_url,
+                    token=token,
+                    sandbox_id=sandbox_id,
+                    local_path=local_input_path,
+                )
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code in (404, 409):
+                    _SANDBOX_POOL.clear(scope_id)
+                    sandbox_id = _create_sandbox(
+                        client, base_url=base_url, token=token, profile=profile, ttl_s=ttl_s
+                    )
+                    _SANDBOX_POOL.set(scope_id, sandbox_id, ttl_s)
+                    uploaded_ws_path = _upload_input_media(
+                        client,
+                        base_url=base_url,
+                        token=token,
+                        sandbox_id=sandbox_id,
+                        local_path=local_input_path,
+                    )
+                else:
+                    raise
+
+        resp = _exec_once(
+            client,
+            base_url=base_url,
+            token=token,
+            sandbox_id=sandbox_id,
+            language=language,
+            code=code,
+            timeout_s=timeout_s,
+        )
+        # Transparently recreate once if the cached sandbox expired or was GC'd
+        if resp.status_code in (404, 409):
+            _SANDBOX_POOL.clear(scope_id)
+            sandbox_id = _create_sandbox(
+                client, base_url=base_url, token=token, profile=profile, ttl_s=ttl_s
+            )
+            _SANDBOX_POOL.set(scope_id, sandbox_id, ttl_s)
+            if local_input_path is not None:
+                uploaded_ws_path = _upload_input_media(
+                    client,
+                    base_url=base_url,
+                    token=token,
+                    sandbox_id=sandbox_id,
+                    local_path=local_input_path,
+                )
+            resp = _exec_once(
+                client,
+                base_url=base_url,
+                token=token,
+                sandbox_id=sandbox_id,
+                language=language,
+                code=code,
+                timeout_s=timeout_s,
+            )
+
+        resp.raise_for_status()
+        payload = resp.json()
+
+        success = bool(payload.get("success", False))
+        raw_output = str(payload.get("output") or "")
+        raw_error = str(payload.get("error") or "")
+        exit_code = payload.get("exit_code")
+        exec_ms = payload.get("execution_time_ms")
+
+        outbound_media: list[OutboundItem] = []
+        if language == "python":
+            outbound_media.extend(_extract_ipython_images(payload, cfg.media_dir))
+        if output_files:
+            outbound_media.extend(
+                _download_output_images(
+                    client,
+                    base_url=base_url,
+                    token=token,
+                    sandbox_id=sandbox_id,
+                    output_files=output_files,
+                    media_dir=cfg.media_dir,
+                    existing_count=len(outbound_media),
+                )
+            )
+
+        out_text = _truncate(raw_output)
+        err_text = _truncate(raw_error, limit=1800)
+
+        parts: list[str] = []
+        if uploaded_ws_path:
+            parts.append(f"[已载入输入图片至 {uploaded_ws_path}]")
+        if out_text:
+            parts.append(f"输出：\n{out_text}")
+        if err_text:
+            parts.append(f"错误：\n{err_text}")
+        if outbound_media:
+            parts.append(f"已生成 {len(outbound_media)} 张图片并自动附带发送到聊天中。")
+        if not parts:
+            parts.append("执行完成（无标准输出）。" if success else "执行失败（无错误详情）。")
+
+        summary_text = "\n".join(parts)
+        return ToolResult(
+            ok=success,
+            data={
+                "language": language,
+                "success": success,
+                "exit_code": exit_code,
+                "execution_time_ms": exec_ms,
+                "output": out_text,
+                "error": err_text,
+                "image_count": len(outbound_media),
+            },
+            display_text=summary_text,
+            llm_summary=summary_text,
+            error=None if success else (err_text or "sandbox_execution_failed"),
+            outbound_media=tuple(outbound_media),
+        )
+    except httpx.TimeoutException:
+        return ToolResult(
+            ok=False,
+            display_text=f"沙箱执行超时（超过 {timeout_s} 秒），请简化代码或减少循环次数。",
+            error="sandbox_timeout",
+        )
+    except httpx.HTTPStatusError as exc:
+        return ToolResult(
+            ok=False,
+            display_text=f"代码沙箱服务返回异常状态（HTTP {exc.response.status_code}），请稍后再试。",
+            error=f"sandbox_http_{exc.response.status_code}",
+        )
+    except Exception:
+        return ToolResult(
+            ok=False,
+            display_text="代码沙箱暂时不可达（可能宿主机离线或服务重启中），请稍后再试。",
+            error="sandbox_unreachable",
+        )
+    finally:
+        if own_client:
+            client.close()
+
+
+def register_sandbox_tools(registry: ToolRegistry) -> None:
+    registry.register(
+        ToolSpec(
+            name="run_code",
+            handler=_h_run_code,
+            scopes=("dm", "group"),
+            expose_to_llm=True,
+            skill_scoped=True,
+            expensive=True,
+            description=(
+                "在独立隔离的 Docker 沙箱容器（Shipyard Neo）中运行代码并返回真实输出。"
+                "支持 python（持久 IPython 内核，预装 numpy/pandas/matplotlib/Pillow/opencv 与中文字体，"
+                "调用 plt.show() 会自动把图片发到群里）、javascript（Node.js）与 shell。"
+                "也可通过 input_media_id 把当前聊天里的图片传进 /workspace 处理，或通过 output_files 回传保存的图片。"
+            ),
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "language": {
+                        "type": "string",
+                        "enum": ["python", "javascript", "shell"],
+                        "description": "执行语言，默认 python",
+                    },
+                    "code": {
+                        "type": "string",
+                        "description": "要执行的完整代码或 shell 命令",
+                    },
+                    "input_media_id": {
+                        "type": "string",
+                        "description": "可选：当前会话中的图片 ID（如 img_xxxx），会自动上传到 /workspace/input.<ext>",
+                    },
+                    "output_files": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选：脚本保存在 /workspace 下的相对图片路径列表（如 ['out.png']），自动发回聊天",
+                    },
+                    "timeout_s": {
+                        "type": "integer",
+                        "description": "可选：超时秒数（1-60）",
+                    },
+                    "reset": {
+                        "type": "boolean",
+                        "description": "可选：为 true 时重置本会话沙箱环境后再执行",
+                    },
+                },
+                "required": ["code"],
+            },
+        )
+    )
