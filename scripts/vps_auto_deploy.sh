@@ -186,14 +186,14 @@ if check_health 15; then
   echo "${NEW_SHA}" > "${DEPLOYED_SHA_FILE}"
   rm -f "${FAILED_SHA_FILE}"
 
-  # Build clean, phone-friendly Chinese release note
+  # Build clean, phone-friendly Chinese release note (UTF-8 safe)
   if [[ -n "${PREV_SHA}" ]] && git -C "${STAGING_DIR}" cat-file -e "${PREV_SHA}^{commit}" 2>/dev/null; then
     COMMIT_LIST="$(git -C "${STAGING_DIR}" log --no-merges --pretty=format:'• %s' "${PREV_SHA}..${NEW_SHA}" | head -n 4)"
-    CHANGED_FILES="$(git -C "${STAGING_DIR}" diff --name-only "${PREV_SHA}..${NEW_SHA}" | head -n 6 | tr '\n' '、' | sed 's/、$//')"
+    CHANGED_FILES="$(git -C "${STAGING_DIR}" diff --name-only "${PREV_SHA}..${NEW_SHA}" | head -n 6 | paste -sd ',' - | sed 's/,/、/g')"
     SHORTSTAT="$(git -C "${STAGING_DIR}" diff --shortstat "${PREV_SHA}..${NEW_SHA}" | sed 's/^ *//')"
   else
     COMMIT_LIST="• ${COMMIT_SUBJECT}"
-    CHANGED_FILES="$(git -C "${STAGING_DIR}" show --name-only --format='' "${NEW_SHA}" | head -n 6 | tr '\n' '、' | sed 's/、$//')"
+    CHANGED_FILES="$(git -C "${STAGING_DIR}" show --name-only --format='' "${NEW_SHA}" | head -n 6 | paste -sd ',' - | sed 's/,/、/g')"
     SHORTSTAT=""
   fi
 
