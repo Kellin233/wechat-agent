@@ -65,6 +65,7 @@ class AgentConfig:
     ambient_probe_every_n: int = 12
     media_max_bytes: int = 500 * 1024 * 1024
     media_max_age_s: float = 7 * 86400.0
+    auto_image_caption: bool = False
     diagnosis_interval_s: float = 21600.0
     diagnosis_first_lookback_messages: int = 200
     diagnosis_scan_max_messages: int = 400
@@ -111,11 +112,11 @@ class AgentConfig:
             personas_dir=Path(os.getenv("AGENT_PERSONAS_DIR", "./personas")).expanduser(),
             skills_dir=Path(os.getenv("AGENT_SKILLS_DIR", "./skills")).expanduser(),
             default_persona=os.getenv("AGENT_DEFAULT_PERSONA", "assistant").strip(),
-            max_model_turns=int(os.getenv("AGENT_MAX_MODEL_TURNS", "4")),
-            max_tool_calls=int(os.getenv("AGENT_MAX_TOOL_CALLS", "6")),
+            max_model_turns=int(os.getenv("AGENT_MAX_MODEL_TURNS", "8")),
+            max_tool_calls=int(os.getenv("AGENT_MAX_TOOL_CALLS", "12")),
             turn_timeout_s=float(os.getenv("AGENT_TURN_TIMEOUT_S", "45")),
-            history_max_turns=int(os.getenv("AGENT_HISTORY_MAX_TURNS", "12")),
-            history_max_chars=int(os.getenv("AGENT_HISTORY_MAX_CHARS", "12000")),
+            history_max_turns=int(os.getenv("AGENT_HISTORY_MAX_TURNS", "24")),
+            history_max_chars=int(os.getenv("AGENT_HISTORY_MAX_CHARS", "24000")),
             group_cooldown_s=float(os.getenv("AGENT_GROUP_COOLDOWN_S", "6")),
             group_hourly_cap=int(os.getenv("AGENT_GROUP_HOURLY_CAP", "40")),
             command_lease_s=float(os.getenv("AGENT_COMMAND_LEASE_S", "25")),
@@ -126,13 +127,14 @@ class AgentConfig:
             output_dedup_window_s=float(os.getenv("AGENT_OUTPUT_DEDUP_WINDOW_S", "45")),
             group_prompt_dedup_window_s=float(os.getenv("AGENT_GROUP_PROMPT_DEDUP_WINDOW_S", "15")),
             planner_model=os.getenv("AGENT_PLANNER_MODEL", "").strip(),
-            in_dialog_window_s=float(os.getenv("AGENT_IN_DIALOG_WINDOW_S", "45")),
-            proactive_cooldown_s=float(os.getenv("AGENT_PROACTIVE_COOLDOWN_S", "150")),
+            in_dialog_window_s=float(os.getenv("AGENT_IN_DIALOG_WINDOW_S", "120")),
+            proactive_cooldown_s=float(os.getenv("AGENT_PROACTIVE_COOLDOWN_S", "60")),
             repeater_min_senders=max(2, int(os.getenv("AGENT_REPEATER_MIN_SENDERS", "3"))),
-            ambient_probe_every_n=max(3, int(os.getenv("AGENT_AMBIENT_PROBE_EVERY_N", "12"))),
+            ambient_probe_every_n=max(2, int(os.getenv("AGENT_AMBIENT_PROBE_EVERY_N", "4"))),
             media_max_bytes=int(os.getenv("AGENT_MEDIA_MAX_BYTES", str(500 * 1024 * 1024))),
             media_max_age_s=float(os.getenv("AGENT_MEDIA_MAX_AGE_S", str(7 * 86400))),
-            diagnosis_interval_s=float(os.getenv("AGENT_DIAGNOSIS_INTERVAL_S", "21600")),
+            auto_image_caption=os.getenv("AGENT_AUTO_IMAGE_CAPTION", "1").strip().lower() not in ("0", "false", "off", "no"),
+            diagnosis_interval_s=float(os.getenv("AGENT_DIAGNOSIS_INTERVAL_S", "3600")),
             diagnosis_first_lookback_messages=max(
                 1, int(os.getenv("AGENT_DIAGNOSIS_FIRST_LOOKBACK_MESSAGES", "200"))
             ),
@@ -146,7 +148,7 @@ class AgentConfig:
                 0.0, float(os.getenv("AGENT_DOUBLE_REPLY_WINDOW_S", "10"))
             ),
             consolidation_interval_s=float(
-                os.getenv("AGENT_CONSOLIDATION_INTERVAL_S", "21600")
+                os.getenv("AGENT_CONSOLIDATION_INTERVAL_S", "3600")
             ),
             consolidation_max_groups=int(os.getenv("AGENT_CONSOLIDATION_MAX_GROUPS", "5")),
         )

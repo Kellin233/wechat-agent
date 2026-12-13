@@ -13,6 +13,7 @@ Responsibilities:
 
 from __future__ import annotations
 
+import base64
 import json
 import random
 import re
@@ -71,8 +72,8 @@ from wechat_agent.types import Actor, InboundEvent, MediaAttachment, OutboundIte
 
 SEMANTIC_SKIP_TOKEN: str = "[[SKIP]]"
 REPEATER_WAVE_GAP_S: float = 300.0
-RECENT_GROUP_IMAGE_WINDOW_S: float = 60.0
-SAME_SPEAKER_IMAGE_WINDOW_S: float = 30.0
+RECENT_GROUP_IMAGE_WINDOW_S: float = 300.0
+SAME_SPEAKER_IMAGE_WINDOW_S: float = 180.0
 _IMAGE_REF_HINT_RE = re.compile(
     r"(?:图|照片|截图|表情|画面|这张|那张|上面|刚才|这是谁|这谁|认一下|认认|帮我看|看看这|啥意思|什么意思|什么东西|什么梗|是谁)"
 )
@@ -278,6 +279,7 @@ class SessionRuntime:
         self._scope_locks_guard = threading.Lock()
         self._scope_locks: dict[str, threading.RLock] = {}
         self._outbound_cond = threading.Condition()
+        self._vision_sem = threading.Semaphore(3)
 
         # Per-group rate limit state (non-admin replies)
         self._rate_lock = threading.Lock()
@@ -1110,6 +1112,14 @@ class SessionRuntime:
                     media=enriched_media,
                     now=time.time(),
                 )
+                if self.config.auto_image_caption and first_att is not None and first_att.kind == "image" and media_id and media_path:
+                    self._schedule_auto_image_caption(
+                        scope_id=scope.scope_id,
+                        media_id=media_id,
+                        local_path=media_path,
+                        mime=media_mime or "image/jpeg",
+                        sender_name=actor.display_name,
+                    )
                 self._media_ingest_count += 1
                 if self._media_ingest_count % 50 == 0:
                     enforce_media_disk_quota(
@@ -1643,6 +1653,17 @@ class SessionRuntime:
                         media_dir=self.config.media_dir,
                         fallback_text=clean_text,
                     )
+                    if not summary_text and not media_items:
+                        with self.db.transaction() as conn:
+                            conn.execute(
+                                "UPDATE inbox_tasks SET status = 'done', error = 'auto_url_unreadable_skipped', updated_at = ? WHERE task_id = ?",
+                                (time.time(), task_id),
+                            )
+                        return ProcessOutcome(
+                            accepted=True,
+                            ambient_only=True,
+                            reason="auto_url_unreadable_skipped",
+                        )
                     if share_rec is not None:
                         save_last_share(self.db, scope.scope_id, share_rec)
                     items_to_send = (
@@ -1856,8 +1877,8 @@ class SessionRuntime:
                         n for n in (self._self_nick, *persona_aliases_p) if n and n.strip()
                     )
                     roster_line = format_member_roster(memory)
-                    recent_ambient = history.load_recent_ambient(exclude_event_id=event.event_id, limit=24)
-                    folded_lines = fold_ambient_messages_for_view(recent_ambient, max_output=15)
+                    recent_ambient = history.load_recent_ambient(exclude_event_id=event.event_id, limit=40)
+                    folded_lines = fold_ambient_messages_for_view(recent_ambient, max_output=25)
                     planner_decision = self.reply_planner.decide(
                         scope_id=scope.scope_id,
                         group_name=scope.display_name or scope.conversation_id,
@@ -2411,6 +2432,83 @@ class SessionRuntime:
             signal_kind=f"quick_{undo_tool}",
             signal_note=f"undo within {int(window_s)}s",
         )
+
+    def _schedule_auto_image_caption(
+        self,
+        *,
+        scope_id: str,
+        media_id: str,
+        local_path: str,
+        mime: str,
+        sender_name: str,
+    ) -> None:
+        """Asynchronously caption an inbound group image via Vision and backfill `media_summary`."""
+        t = threading.Thread(
+            target=self.caption_image_sync,
+            kwargs={
+                "scope_id": scope_id,
+                "media_id": media_id,
+                "local_path": local_path,
+                "mime": mime,
+                "sender_name": sender_name,
+            },
+            name=f"auto-vision-{media_id[:10]}",
+            daemon=True,
+        )
+        t.start()
+
+    def caption_image_sync(
+        self,
+        *,
+        scope_id: str,
+        media_id: str,
+        local_path: str,
+        mime: str = "image/jpeg",
+        sender_name: str = "群友",
+    ) -> str:
+        """Caption a single stored image using Vision and atomically persist `media_summary`."""
+        with self._vision_sem:
+            try:
+                safe_path = resolve_safe_media_path(self.config.media_dir, local_path)
+                if safe_path is None:
+                    return ""
+                raw_bytes = safe_path.read_bytes()
+                if not raw_bytes or len(raw_bytes) > 8 * 1024 * 1024:
+                    return ""
+                b64 = base64.b64encode(raw_bytes).decode("ascii")
+                resp = self.planner_provider.chat(
+                    instructions="你是精准的群聊识图助手，只描述真实看到的画面主体、关键文字(OCR)、截图内容或梗，绝不编造。",
+                    messages=[
+                        {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": f"用不超过 100 字的客观中文概括这张由 {sender_name} 发的图片内容（如有重要文字/标题请读出来）。",
+                                },
+                                {
+                                    "type": "image_url",
+                                    "image_url": {"url": f"data:{mime};base64,{b64}"},
+                                },
+                            ],
+                        }
+                    ],
+                    tools=(),
+                    timeout_s=30.0,
+                    session_key=f"vision:{scope_id}",
+                )
+                summary = " ".join((resp.content or "").split()).strip()[:120]
+                if not summary:
+                    return ""
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        "UPDATE normalized_messages SET media_summary = ? WHERE scope_id = ? AND media_id = ? AND media_summary = ''",
+                        (summary, scope_id, media_id),
+                    )
+                return summary
+            except Exception as exc:
+                print(f"[auto-vision:err] {media_id} {exc!r}", flush=True)
+                return ""
 
     def _notify_outbound(self) -> None:
         with self._outbound_cond:

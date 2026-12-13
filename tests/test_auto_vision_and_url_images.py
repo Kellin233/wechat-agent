@@ -1,0 +1,224 @@
+"""Tests for async auto-image captioning, multimodal URL image extraction, and anti-crawl silence."""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+from typing import Any, Sequence
+
+from wechat_agent.config import AgentConfig
+from wechat_agent.core.preprocess import fold_ambient_messages_for_view
+from wechat_agent.core.session import SessionRuntime
+from wechat_agent.core.tools import ToolRegistry
+from wechat_agent.storage.db import Database
+from wechat_agent.tools.all import register_all_tools
+from wechat_agent.tools.core_primitives import MAX_HISTORY_CHARS
+from wechat_agent.tools.web import (
+    build_auto_url_reply,
+    extract_html_image_urls,
+    parse_twitter_rich,
+    summarize_url,
+)
+from wechat_agent.types import InboundEvent, LLMResponse, MediaAttachment
+
+
+class _VisionCaptureProvider:
+    def __init__(self, reply: str = "一张咖啡菜单截图，标价35元") -> None:
+        self.reply = reply
+        self.calls: list[dict[str, Any]] = []
+
+    def chat(
+        self,
+        *,
+        instructions: str,
+        messages: Sequence[dict[str, Any]],
+        tools: Sequence[dict[str, Any]] = (),
+        timeout_s: float = 40.0,
+        session_key: str = "",
+    ) -> LLMResponse:
+        self.calls.append({"instructions": instructions, "messages": list(messages), "session_key": session_key})
+        return LLMResponse(content=self.reply)
+
+
+def test_async_auto_image_caption_backfills_media_summary_for_ambient_view(tmp_path: Path) -> None:
+    pdir = tmp_path / "personas"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "assistant.md").write_text("---\nname: 小助手\n---\n你是助手。", encoding="utf-8")
+
+    cfg = AgentConfig(
+        data_dir=tmp_path / "data",
+        personas_dir=pdir,
+        admin_user_id="wxid_admin",
+        auto_image_caption=True,
+    )
+    cfg.media_dir.mkdir(parents=True, exist_ok=True)
+    img_path = cfg.media_dir / "img_auto_test.jpg"
+    img_path.write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 128)
+
+    db = Database(cfg.db_path)
+    prov = _VisionCaptureProvider("一杯冰美式咖啡和甜点菜单截图")
+    reg = ToolRegistry()
+    register_all_tools(reg, config=cfg)
+    rt = SessionRuntime(config=cfg, db=db, provider=prov, registry=reg)
+    try:
+        rt.sync_heartbeat(startup=True, self_nick="测试助手")
+        rt.set_group_enabled("g_vis@chatroom", True, display_name="视觉群")
+
+        out = rt.handle_event(
+            InboundEvent(
+                "evt-img-1",
+                "g_vis@chatroom",
+                True,
+                "u1",
+                "Alice",
+                "[用户发送了一张图片]",
+                False,
+                media=(
+                    MediaAttachment(
+                        kind="image",
+                        mime="image/jpeg",
+                        local_path=str(img_path),
+                        media_id="img_auto_test",
+                    ),
+                ),
+            )
+        )
+        assert out.ambient_only is True
+
+        # Wait briefly for background Vision thread to backfill media_summary
+        deadline = time.time() + 3.0
+        msum = ""
+        while time.time() < deadline:
+            with db.read() as conn:
+                row = conn.execute(
+                    "SELECT media_summary FROM normalized_messages WHERE media_id = 'img_auto_test'"
+                ).fetchone()
+                msum = str(row["media_summary"] or "") if row else ""
+            if msum:
+                break
+            time.sleep(0.05)
+
+        assert "冰美式" in msum
+        assert len(prov.calls) == 1
+        user_content = prov.calls[0]["messages"][0]["content"]
+        assert isinstance(user_content, list) and any(p.get("type") == "image_url" for p in user_content)
+
+        # Ambient view now surfaces the visual caption automatically!
+        with db.read() as conn:
+            amb = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT sender_name, is_bot, msg_type, content, refer_summary, media_id, media_summary, source_time "
+                    "FROM normalized_messages WHERE scope_id = 'group:g_vis@chatroom'"
+                ).fetchall()
+            ]
+        lines = fold_ambient_messages_for_view(amb, max_output=20)
+        assert any("img_auto_test" in ln and "冰美式" in ln for ln in lines)
+    finally:
+        db.close()
+
+
+def test_extract_html_image_urls_filters_noise_and_keeps_article_images() -> None:
+    sample_html = """
+    <html><head>
+      <meta property="og:image" content="https://cdn.example.com/cover.jpg" />
+      <meta name="twitter:image" content="//cdn.example.com/card.png" />
+    </head><body>
+      <img src="/static/favicon.ico" />
+      <img src="https://cdn.example.com/user_avatar_32.png" />
+      <img src="data:image/png;base64,AAAA" />
+      <img data-src="https://mmbiz.qpic.cn/mmbiz_jpg/article_chart_01/640" />
+      <img src="/images/photo_big.jpg" />
+    </body></html>
+    """
+    urls = extract_html_image_urls(sample_html, "https://blog.example.com/post/1", max_images=4)
+    assert urls == [
+        "https://cdn.example.com/cover.jpg",
+        "https://cdn.example.com/card.png",
+        "https://mmbiz.qpic.cn/mmbiz_jpg/article_chart_01/640",
+        "https://blog.example.com/images/photo_big.jpg",
+    ]
+
+
+def test_summarize_url_attaches_images_and_auto_url_silently_skips_anti_crawl(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import wechat_agent.tools.web as web_mod
+
+    fake_jpeg = b"\xff\xd8\xff\xe0" + b"X" * 5000
+    monkeypatch.setattr(
+        web_mod,
+        "fetch_url_text",
+        lambda url, **kw: {
+            "url": url,
+            "title": "图文帖子",
+            "content": "正文简述",
+            "image_urls": ["https://cdn.example.com/pic1.jpg"],
+        },
+    )
+    monkeypatch.setattr(web_mod, "_download_image_bytes", lambda url, **kw: fake_jpeg)
+
+    prov = _VisionCaptureProvider("图文总结：配图展示了一张架构图。")
+    res_text = summarize_url(prov, "https://example.com/article", media_dir=tmp_path)
+    assert "已读图文" in res_text and "架构图" in res_text
+    assert isinstance(prov.calls[0]["messages"][0]["content"], list)
+    assert any(p.get("type") == "image_url" for p in prov.calls[0]["messages"][0]["content"])
+
+    # Anti-crawl failure in auto_url mode MUST return empty (NEVER parrot fallback_text!)
+    def _fail_fetch(url: str, **kw: Any) -> dict[str, Any]:
+        raise ValueError("需要登录")
+
+    monkeypatch.setattr(web_mod, "fetch_url_text", _fail_fetch)
+    prov2 = _VisionCaptureProvider("不应被调用")
+    summary, media, rec = build_auto_url_reply(
+        provider=prov2,
+        url="https://m.tb.cn/fake_item",
+        media_dir=tmp_path,
+        fallback_text="快来捡漏某个二手商品链接",
+    )
+    assert summary == "" and media == () and rec is None
+    assert len(prov2.calls) == 0
+
+
+def test_parse_twitter_rich_extracts_text_quote_and_images(tmp_path: Path, monkeypatch: Any) -> None:
+    import wechat_agent.tools.web as web_mod
+
+    fx_payload = {
+        "tweet": {
+            "text": "Hello from X!",
+            "likes": 12000,
+            "retweets": 300,
+            "replies": 45,
+            "author": {"name": "AliceDev", "screen_name": "alicedev"},
+            "quote": {"text": "Quoted context", "author": {"name": "Bob"}},
+            "media": {"photos": [{"url": "https://pbs.twimg.com/media/demo1.jpg"}]},
+        }
+    }
+    monkeypatch.setattr(
+        web_mod,
+        "_fetch_with_per_hop_ssrf_guard",
+        lambda url, **kw: (url, "application/json", json.dumps(fx_payload).encode("utf-8")),
+    )
+    # Build a valid 10x10 JPEG via Pillow if installed, else empty bytes
+    try:
+        from PIL import Image
+        import io
+
+        buf = io.BytesIO()
+        Image.new("RGB", (20, 20), color=(255, 100, 50)).save(buf, format="JPEG")
+        valid_jpg = buf.getvalue()
+    except Exception:
+        valid_jpg = b""
+
+    monkeypatch.setattr(web_mod, "_download_image_bytes", lambda url, **kw: valid_jpg or None)
+    parsed = parse_twitter_rich("https://x.com/alicedev/status/1234567890", tmp_path)
+    assert parsed is not None
+    meta_text, outbound_media, cache_rec = parsed
+    assert "AliceDev" in meta_text and "Hello from X!" in meta_text and "Quoted context" in meta_text
+    assert cache_rec["platform"] == "x"
+    if valid_jpg:
+        assert len(outbound_media) == 1
+        assert len(cache_rec["image_paths"]) == 1
+
+    assert MAX_HISTORY_CHARS == 20000

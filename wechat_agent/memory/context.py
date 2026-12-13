@@ -255,7 +255,7 @@ def format_member_roster(
 def _format_ambient_block(ambient: Sequence[dict[str, Any]]) -> str:
     if not ambient:
         return ""
-    lines = fold_ambient_messages_for_view(ambient, max_output=20)
+    lines = fold_ambient_messages_for_view(ambient, max_output=45)
     if not lines:
         return ""
     return (
@@ -497,7 +497,7 @@ class ContextBuilder:
 
         # 2. Recent ambient group messages (role="user", NEVER "system"/"developer")
         if scope.scope_type == "group":
-            ambient = history.load_recent_ambient(exclude_event_id=event.event_id, limit=32)
+            ambient = history.load_recent_ambient(exclude_event_id=event.event_id, limit=60)
             ambient_block = _format_ambient_block(ambient)
             if ambient_block:
                 messages.append({"role": "user", "content": ambient_block})

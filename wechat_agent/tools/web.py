@@ -184,7 +184,49 @@ def _fetch_with_per_hop_ssrf_guard(
     raise ValueError("重定向次数过多")
 
 
-def fetch_url_text(url: str, *, max_chars: int = 6000, timeout: float = 12.0) -> dict[str, str]:
+_SKIP_IMG_RE = re.compile(
+    r"(favicon|sprite|emoji|avatar|headimg|icon|badge|pixel|beacon|spacer|blank|1x1|\.svg(?:\?|$)|\.ico(?:\?|$))",
+    re.I,
+)
+
+
+def extract_html_image_urls(raw_html: str, base_url: str, *, max_images: int = 4) -> list[str]:
+    """Extract high-signal article/card image URLs (og:image, twitter:image, WeChat data-src, img src)."""
+    candidates: list[str] = []
+    # 1. OpenGraph / Twitter Card preview images first
+    for pat in (
+        r'<meta[^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\'][^>]+content=["\']([^"\']+)["\']',
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\']',
+    ):
+        for m in re.finditer(pat, raw_html, re.I):
+            candidates.append(html.unescape(m.group(1)).strip())
+
+    # 2. Body images (prefer WeChat MP data-src, then regular src)
+    for m in re.finditer(r'<img\b[^>]+?(?:data-src|data-original|src)=["\']([^"\']+)["\']', raw_html, re.I):
+        candidates.append(html.unescape(m.group(1)).strip())
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw_u in candidates:
+        if not raw_u or raw_u.startswith(("data:", "javascript:", "blob:")):
+            continue
+        if raw_u.startswith("//"):
+            raw_u = "https:" + raw_u
+        abs_u = urllib.parse.urljoin(base_url, raw_u)
+        if not abs_u.startswith(("http://", "https://")):
+            continue
+        if _SKIP_IMG_RE.search(abs_u):
+            continue
+        if abs_u in seen:
+            continue
+        seen.add(abs_u)
+        out.append(abs_u)
+        if len(out) >= max_images:
+            break
+    return out
+
+
+def fetch_url_text(url: str, *, max_chars: int = 6000, timeout: float = 12.0) -> dict[str, Any]:
     parsed = validate_public_url(url)
     host_l = (parsed.hostname or "").lower()
     ua = (
@@ -239,6 +281,7 @@ def fetch_url_text(url: str, *, max_chars: int = 6000, timeout: float = 12.0) ->
                 "url": url,
                 "title": str(meta.get("full_name") or f"{owner}/{repo}"),
                 "content": summary_src[:max_chars],
+                "image_urls": [],
             }
         except Exception:
             pass
@@ -249,39 +292,93 @@ def fetch_url_text(url: str, *, max_chars: int = 6000, timeout: float = 12.0) ->
     if cm:
         charset = cm.group(1)
     decoded = raw.decode(charset, errors="replace")
+    image_urls: list[str] = []
     if "html" in ctype or "<html" in decoded[:500].lower():
         title, content = _strip_html(decoded)
+        image_urls = extract_html_image_urls(decoded, final_url, max_images=4)
     else:
         title, content = "", decoded.strip()
-    if not content:
+    if not content and not image_urls:
         raise ValueError("网页正文为空或需要登录才能查看")
-    return {"url": final_url, "title": title[:200], "content": content[:max_chars]}
+    return {
+        "url": final_url,
+        "title": title[:200],
+        "content": content[:max_chars],
+        "image_urls": image_urls,
+    }
 
 
-def summarize_url(provider: LLMProvider, url: str, *, fallback_text: str = "") -> str:
+def _build_url_vision_images(
+    image_urls: list[str],
+    *,
+    referer: str,
+    media_dir: Path | None = None,
+) -> list[str]:
+    """Download up to 4 page images (SSRF-guarded) and return base64 JPEG/PNG data URLs for Vision."""
+    raw_imgs: list[bytes] = []
+    for u in image_urls[:4]:
+        raw = _download_image_bytes(u, referer=referer, timeout=10.0)
+        if raw and len(raw) >= 4096:
+            raw_imgs.append(raw)
+    if not raw_imgs:
+        return []
+    if len(raw_imgs) > 1 and media_dir is not None:
+        try:
+            sheets = _stitch_images_to_sheets(raw_imgs, media_dir, prefix="urlimg", per_sheet=4)
+            if sheets:
+                return [f"data:image/jpeg;base64,{base64.b64encode(sheets[0].read_bytes()).decode('ascii')}"]
+        except Exception:
+            pass
+    data_urls: list[str] = []
+    for raw in raw_imgs[:2]:
+        mime = "image/png" if raw[:4] == b"\x89PNG" else "image/jpeg"
+        data_urls.append(f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}")
+    return data_urls
+
+
+def summarize_url(
+    provider: LLMProvider,
+    url: str,
+    *,
+    fallback_text: str = "",
+    media_dir: Path | None = None,
+    allow_fallback_only: bool = True,
+) -> str:
     try:
         page = fetch_url_text(url)
     except Exception:
+        if not allow_fallback_only:
+            return ""
         if not fallback_text.strip():
             raise
-        page = {"url": url, "title": "", "content": fallback_text.strip()[:2000]}
+        page = {"url": url, "title": "", "content": fallback_text.strip()[:2000], "image_urls": []}
+
+    img_data_urls = _build_url_vision_images(
+        list(page.get("image_urls") or ()),
+        referer=str(page.get("url") or url),
+        media_dir=media_dir,
+    )
+    text_block = f"标题：{page['title'] or '无'}\n链接：{page['url']}\n正文：\n{page['content'] or '（正文极少，请重点看附带配图）'}"
+    if img_data_urls:
+        user_content: Any = [{"type": "text", "text": text_block}] + [
+            {"type": "image_url", "image_url": {"url": u}} for u in img_data_urls
+        ]
+    else:
+        user_content = text_block
+
     resp = provider.chat(
         instructions=(
-            "你是网页/帖子内容速读助手。请将提供的内容总结为清晰简练的中文："
-            "1) 一句话定位；2) 2-4条核心要点（如果正文只有标题和配图说明，诚实概括已知信息并说明主要内容在配图中，绝不编造）。"
-            "总字数控制在 220 字以内。"
+            "你是多模态网页/帖子速读助手。请结合正文与附带配图（如有）总结为清晰简练的中文："
+            "1) 一句话定位；2) 2-4条核心要点（务必读出配图里的关键文字、截图或画面信息，绝不编造）。"
+            "总字数控制在 260 字以内。"
         ),
-        messages=[
-            {
-                "role": "user",
-                "content": f"标题：{page['title'] or '无'}\n链接：{page['url']}\n正文：\n{page['content']}",
-            }
-        ],
+        messages=[{"role": "user", "content": user_content}],
         tools=(),
-        timeout_s=30.0,
+        timeout_s=35.0,
     )
     title_line = f"🔗 {page['title']}\n" if page["title"] else f"🔗 {page['url']}\n"
-    return title_line + (resp.content.strip() or "摘要生成为空。")
+    img_note = "（已读图文）\n" if img_data_urls else ""
+    return title_line + img_note + (resp.content.strip() or "摘要生成为空。")
 
 
 # ---------------------------------------------------------------------------
@@ -569,6 +666,84 @@ def load_last_share(db: Database, scope_id: str) -> dict[str, Any] | None:
         return None
 
 
+def parse_twitter_rich(
+    url: str, media_dir: Path
+) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None:
+    """Parse X/Twitter status via public FxTwitter JSON API -> full text + stitched tweet images."""
+    parsed = urllib.parse.urlparse(url)
+    m = re.search(r"/([^/]+)/status/(\d+)", parsed.path or "")
+    if not m:
+        return None
+    user_handle, status_id = m.group(1), m.group(2)
+    api_url = f"https://api.fxtwitter.com/{user_handle}/status/{status_id}"
+    try:
+        _, _, raw = _fetch_with_per_hop_ssrf_guard(
+            api_url,
+            headers={"User-Agent": _UA, "Accept": "application/json"},
+            timeout=15.0,
+            max_bytes=512_000,
+        )
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+    tweet = data.get("tweet") if isinstance(data, dict) else None
+    if not isinstance(tweet, dict):
+        return None
+
+    author_obj = tweet.get("author") or {}
+    author = str(author_obj.get("name") or author_obj.get("screen_name") or user_handle)
+    body = str(tweet.get("text") or "").strip()
+    quote = tweet.get("quote") if isinstance(tweet.get("quote"), dict) else None
+    if quote and quote.get("text"):
+        q_author = str((quote.get("author") or {}).get("name") or "引用")
+        body = f"{body}\n\n[引用 @{q_author}]：{str(quote.get('text') or '').strip()}".strip()
+
+    img_urls: list[str] = []
+    for container in (tweet, quote):
+        if not isinstance(container, dict):
+            continue
+        media = container.get("media") or {}
+        for ph in (media.get("photos") or ()):
+            u = str(ph.get("url") or "").strip()
+            if u and u not in img_urls:
+                img_urls.append(u)
+        for vd in (media.get("videos") or ()):
+            thumb = str(vd.get("thumbnail_url") or "").strip()
+            if thumb and thumb not in img_urls:
+                img_urls.append(thumb)
+
+    raw_imgs: list[bytes] = []
+    for u in img_urls[:6]:
+        b = _download_image_bytes(u, referer="https://x.com/", timeout=12.0)
+        if b:
+            raw_imgs.append(b)
+
+    sheets = _stitch_images_to_sheets(raw_imgs, media_dir, prefix="xpost", per_sheet=4) if raw_imgs else []
+    outbound_media = tuple(
+        OutboundItem(kind="image", media_url=f"/wechat/agent/media/{p.name}", media_file=p.name)
+        for p in sheets[:2]
+    )
+
+    stats = (
+        f"❤️ {_fmt_count(tweet.get('likes'))}  "
+        f"🔁 {_fmt_count(tweet.get('retweets'))}  "
+        f"💬 {_fmt_count(tweet.get('replies'))}"
+    )
+    meta_lines = [f"🐦 X/Twitter | {author}", body or "（纯图/视频推文）", stats]
+    if raw_imgs:
+        meta_lines.append(f"🖼️ 已抓取 {len(raw_imgs)} 张推文配图")
+    meta_text = "\n".join(meta_lines)
+    cache_rec = {
+        "platform": "x",
+        "url": url,
+        "title": f"X推文 - {author}",
+        "text": meta_text,
+        "image_paths": [str(p) for p in sheets],
+        "saved_at": time.time(),
+    }
+    return meta_text, outbound_media, cache_rec
+
+
 def build_auto_url_reply(
     *,
     provider: LLMProvider,
@@ -576,8 +751,8 @@ def build_auto_url_reply(
     media_dir: Path,
     fallback_text: str = "",
 ) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any] | None]:
-    """Mode A for rich social links (Xiaohongshu/Bilibili: original text + HD images, 0 LLM cost);
-    concise `summarize_url` for general web pages & GitHub repos."""
+    """Mode A for rich social links (Xiaohongshu/Bilibili/X: original text + HD images);
+    multimodal `summarize_url` for general web pages & GitHub repos; silent skip on anti-crawl walls."""
     host = (urllib.parse.urlparse(url).hostname or "").lower()
     if any(d in host for d in ("xiaohongshu.com", "xhslink.com", "rednote.com")):
         res = parse_xiaohongshu_rich(url, media_dir)
@@ -587,8 +762,19 @@ def build_auto_url_reply(
         res = parse_bilibili_rich(url, media_dir)
         if res is not None:
             return res
+    elif any(d in host for d in ("x.com", "twitter.com")):
+        res = parse_twitter_rich(url, media_dir)
+        if res is not None:
+            return res
 
-    summary = summarize_url(provider, url, fallback_text=fallback_text)
+    # Never parrot the user's own message caption when an e-commerce/login-walled link fails to fetch!
+    summary = summarize_url(
+        provider,
+        url,
+        fallback_text=fallback_text,
+        media_dir=media_dir,
+        allow_fallback_only=False,
+    )
     return summary, (), None
 
 
@@ -692,6 +878,8 @@ def _h_url_summary(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             rich_res = parse_xiaohongshu_rich(url, media_dir)
         elif media_dir is not None and any(d in host for d in ("bilibili.com", "b23.tv")):
             rich_res = parse_bilibili_rich(url, media_dir)
+        elif media_dir is not None and any(d in host for d in ("x.com", "twitter.com")):
+            rich_res = parse_twitter_rich(url, media_dir)
 
         if rich_res is not None:
             meta_text, outbound_media, cache_rec = rich_res
@@ -706,7 +894,7 @@ def _h_url_summary(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
                 outbound_media=outbound_media,
             )
 
-        text = summarize_url(ctx.provider, url)
+        text = summarize_url(ctx.provider, url, media_dir=media_dir)
         return ToolResult(ok=True, display_text=text, llm_summary=text)
     except Exception as exc:
         msg = f"摘要失败：{exc}"

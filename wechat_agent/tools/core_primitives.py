@@ -21,7 +21,7 @@ from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
 from wechat_agent.types import ToolResult
 
 TZ_CN = timezone(timedelta(hours=8))
-MAX_HISTORY_CHARS: int = 8000
+MAX_HISTORY_CHARS: int = 20000
 
 
 def _h_search_history(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
@@ -159,7 +159,7 @@ def _h_search_history(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
 
     merged.sort(key=lambda r: float(r.get("source_time") or 0.0))
     total_matched = len(merged)
-    earliest_ts = datetime.fromtimestamp(float(merged[0]["source_time"]), TZ_CN).strftime("%m-%d %H:%M")
+    earliest_ts = datetime.fromtimestamp(float(merged[0]["source_time"]), TZ_CN).strftime("%Y-%m-%d %H:%M")
     selected = merged[-limit:]
 
     lines: list[str] = []
