@@ -27,6 +27,13 @@ from typing import Any, Sequence
 
 from wechat_agent.config import AgentConfig
 from wechat_agent.core.bubbles import split_conversational_bubbles
+from wechat_agent.core.heartflow import (
+    Arrival,
+    GroupSignals,
+    HeartflowConfig,
+    HeartflowEngine,
+    is_pure_emoji_text,
+)
 from wechat_agent.core.loop import AgentLoop, ToolCallTrace, TraceSink
 from wechat_agent.core.planner import PlannerDecision, PlannerTrigger, ReplyPlanner
 from wechat_agent.core.preprocess import (
@@ -87,6 +94,7 @@ _PLANNER_TRIGGER_RANK: dict[str | None, int] = {
     "ambient_bubble": 5,
     "empty_mention": 6,
     "queued_followup": 7,
+    "silence_wake": 8,
 }
 
 
@@ -246,6 +254,7 @@ class SessionRuntime:
         self.provider = provider
         self.planner_provider = planner_provider or provider
         self.reply_planner = ReplyPlanner(self.planner_provider)
+        self.heartflow = HeartflowEngine(HeartflowConfig.from_agent_config(config))
         self.registry = registry
         self.lesson_store = LessonStore(db)
         self.evolution_store = EvolutionDraftStore(db)
@@ -599,6 +608,58 @@ class SessionRuntime:
                 bucket.append(now)
         return True, ""
 
+    def _heartflow_arrival(
+        self,
+        *,
+        scope_id: str,
+        sender_id: str,
+        text: str,
+        at_mono: float,
+        at_wall: float,
+        is_mention: bool = False,
+        is_quote_bot: bool = False,
+        is_command: bool = False,
+        is_media: bool = False,
+        is_pure_emoji: bool = False,
+        has_url: bool = False,
+    ) -> Arrival:
+        del scope_id  # arrival is scope-free; the engine keys state by scope
+        return Arrival(
+            at_mono=at_mono,
+            at_wall=at_wall,
+            sender_id=sender_id,
+            text=text,
+            is_mention=is_mention,
+            is_quote_bot=is_quote_bot,
+            is_command=is_command,
+            is_media=is_media,
+            is_bare_image=bool(is_media and not (text or "").strip()),
+            is_pure_emoji=is_pure_emoji,
+            has_url=has_url,
+        )
+
+    def _mirror_heartflow_state(self, scope_id: str) -> None:
+        """Keep legacy private test attributes in sync with Heartflow state.
+
+        Existing tests read `_ambient_since_probe` and `_last_proactive_reply_at`
+        directly; `_repeater_state` is kept as a best-effort compatibility mirror.
+        """
+        counter = self.heartflow.ambient_counter(scope_id)
+        repeater = self.heartflow.repeater_state(scope_id)
+        with self._rate_lock:
+            self._ambient_since_probe[scope_id] = counter
+            if repeater is None:
+                self._repeater_state.pop(scope_id, None)
+            else:
+                norm_key, raw_text, senders, last_at, triggered = repeater
+                self._repeater_state[scope_id] = _RepeaterState(
+                    norm_key=norm_key,
+                    raw_text=raw_text,
+                    senders=set(senders),
+                    last_at=float(last_at),
+                    triggered=bool(triggered),
+                )
+
     def _track_group_repeater(
         self,
         *,
@@ -608,45 +669,20 @@ class SessionRuntime:
         chime_enabled: bool,
         has_media: bool,
     ) -> bool:
-        """Track consecutive identical group messages across distinct speakers.
-
-        Returns True when `repeater_min_senders` (default 3) distinct speakers consecutively
-        send the same short text and `chime_enabled` is on. Instead of sending a hardcoded
-        canned string, the caller routes the wave to Left-Brain `ReplyPlanner` -> Right-Brain.
-        """
-        eligible = (
-            not has_media
-            and 1 <= len(clean_text) <= 80
-            and not clean_text.startswith("/")
-            and not _BLIND_MEDIA_PLACEHOLDER_RE.match(clean_text)
-            and not extract_urls(clean_text)
+        """Compatibility wrapper; Heartflow owns repeater state."""
+        fired = self.heartflow.observe_repeater(
+            scope_id=scope_id,
+            sender_id=sender_id,
+            text=clean_text,
+            chime_enabled=chime_enabled,
+            has_media=has_media,
+            has_url=bool(extract_urls(clean_text)),
+            is_blind_placeholder=bool(
+                _BLIND_MEDIA_PLACEHOLDER_RE.match(clean_text)
+            ),
         )
-        min_senders = max(2, int(self.config.repeater_min_senders))
-        now = time.time()
-        with self._rate_lock:
-            if not eligible:
-                self._repeater_state.pop(scope_id, None)
-                return False
-            norm_key = _normalize_repeat_key(clean_text)
-            if not norm_key:
-                self._repeater_state.pop(scope_id, None)
-                return False
-            state = self._repeater_state.get(scope_id)
-            if state is not None and state.norm_key == norm_key and (now - state.last_at) <= REPEATER_WAVE_GAP_S:
-                state.senders.add(sender_id)
-                state.last_at = now
-                if chime_enabled and not state.triggered and len(state.senders) >= min_senders:
-                    state.triggered = True
-                    return True
-                return False
-            self._repeater_state[scope_id] = _RepeaterState(
-                norm_key=norm_key,
-                raw_text=clean_text,
-                senders={sender_id},
-                last_at=now,
-                triggered=False,
-            )
-            return False
+        self._mirror_heartflow_state(scope_id)
+        return fired
 
     def _is_duplicate_outbound(self, scope_id: str, text: str) -> bool:
         """Return True if an exact or near-identical reply was just sent to this group."""
@@ -1160,18 +1196,20 @@ class SessionRuntime:
             # In groups, un-mentioned non-command messages use MaiBot-inspired two-stage Heartflow:
             # Stage 0 (0-cost prefilter):
             #   - Explicit @bot / quoting bot / slash command / auto_url -> bypass Left-Brain directly to Right-Brain
-            #   - Non-explicit -> only wake Left-Brain ReplyPlanner on:
-            #       alias_hit | active_dialog (45s) | group_repeater (>=3 speakers) | free_reply | ambient_bubble
+            #   - Non-explicit -> Heartflow decides whether to wake Left-Brain ReplyPlanner
             # Stage 1 (Left-Brain ReplyPlanner): tool-less JSON gate deciding skip vs reply + hint
             # Stage 2 (Right-Brain AgentLoop): full persona + tools when approved
             auto_url: str | None = None
             planner_trigger: PlannerTrigger | None = None
             allow_semantic_skip = False
+            heartflow_batch_size = 1
+            heartflow_batch_span_s = 0.0
             explicit_direct = bool(event.mentioned or refer_is_bot or matched is not None)
             if scope.scope_type == "group" and explicit_direct:
                 with self._rate_lock:
                     self._repeater_state.pop(scope.scope_id, None)
                     self._ambient_since_probe[scope.scope_id] = 0
+                self.heartflow.note_direct(scope.scope_id)
                 # Metadata-only feature-request signal: explicit bot mention + suggestion cue.
                 if (
                     not is_stale_event
@@ -1200,6 +1238,18 @@ class SessionRuntime:
                             if enriched_media:
                                 buf_e.media.extend(enriched_media)
                             buf_e.last_at = time.monotonic()
+                            self.heartflow.note_arrival(
+                                scope.scope_id,
+                                self._heartflow_arrival(
+                                    scope_id=scope.scope_id,
+                                    sender_id=actor.user_id,
+                                    text=clean_text,
+                                    at_mono=time.monotonic(),
+                                    at_wall=time.time(),
+                                    is_media=bool(enriched_media),
+                                    has_url=bool(extract_urls(clean_text)),
+                                ),
+                            )
                             self._empty_mention_cond.notify_all()
                             folded_into_empty = True
                     if folded_into_empty:
@@ -1211,100 +1261,109 @@ class SessionRuntime:
 
                 gs = self._group_settings(scope.scope_id)
                 now_rt = time.time()
+                now_mono = time.monotonic()
+                urls = extract_urls(normalized_event_text)
+                if bool(gs.get("auto_url_summary")) and urls:
+                    auto_url = urls[0]
 
-                repeater_fired = False
-                if not is_stale_event:
-                    repeater_fired = self._track_group_repeater(
+                alias_hit = False
+                in_dialog = False
+                dismiss_dialog = False
+                # Legacy only evaluated alias/dialog state when this event was
+                # not an auto-URL turn; keep that ordering exact.
+                if auto_url is None:
+                    persona_aliases, _ = load_persona_meta(self.config.personas_dir, persona)
+                    cand_terms = build_dynamic_candidate_terms(
+                        self_nick=self._self_nick,
+                        persona_aliases=persona_aliases,
+                    )
+                    alias_hit = bool(matches_candidate_terms(clean_text, cand_terms))
+                    dialog_key = (scope.scope_id, actor.user_id)
+                    with self._rate_lock:
+                        in_dialog = now_rt <= self._active_dialog_until.get(dialog_key, 0.0)
+                    dismiss_dialog = bool(_DISMISS_DIALOG_RE.match(clean_text))
+                    if in_dialog and dismiss_dialog:
+                        with self._rate_lock:
+                            self._active_dialog_until.pop(dialog_key, None)
+                        in_dialog = False
+
+                decision = self.heartflow.observe(
+                    scope.scope_id,
+                    self._heartflow_arrival(
                         scope_id=scope.scope_id,
                         sender_id=actor.user_id,
-                        clean_text=clean_text,
+                        text=clean_text,
+                        at_mono=now_mono,
+                        at_wall=now_rt,
+                        is_mention=event.mentioned,
+                        is_quote_bot=refer_is_bot,
+                        is_command=matched is not None,
+                        is_media=bool(event.media),
+                        is_pure_emoji=is_pure_emoji_text(clean_text),
+                        has_url=bool(urls),
+                    ),
+                    GroupSignals(
                         chime_enabled=bool(gs.get("chime_enabled")),
-                        has_media=bool(event.media),
+                        free_reply=bool(gs.get("free_reply")),
+                        proactive_enabled=bool(gs.get("proactive_enabled")),
+                        alias_hit=alias_hit,
+                        in_dialog=in_dialog,
+                        dismiss_dialog=dismiss_dialog,
+                        is_stale=is_stale_event,
+                        has_auto_url=auto_url is not None,
+                        is_blind_placeholder=bool(
+                            not event.media
+                            and _BLIND_MEDIA_PLACEHOLDER_RE.match(clean_text)
+                        ),
+                    ),
+                )
+                planner_trigger = decision.trigger
+                self._mirror_heartflow_state(scope.scope_id)
+
+                if (
+                    alias_hit
+                    and not is_stale_event
+                    and detect_feature_request(clean_text)
+                ):
+                    self.lesson_store.record_feedback(
+                        scope_id=scope.scope_id,
+                        event_id=event.event_id,
+                        actor_id=actor.user_id,
+                        signal_kind="explicit_feature_request",
+                        signal_note="group_alias_feature_suggestion",
+                        attribution="unattributed",
                     )
 
-                if repeater_fired:
-                    with self._rate_lock:
-                        last_p = self._last_proactive_reply_at.get(scope.scope_id, 0.0)
-                    if (now_rt - last_p) >= float(self.config.proactive_cooldown_s):
-                        planner_trigger = "group_repeater"
+                if decision.session_action == "drop":
+                    return ProcessOutcome(
+                        accepted=True,
+                        ambient_only=True,
+                        reason=decision.reason,
+                    )
 
-                if planner_trigger is None:
-                    # Never hallucinate reactions to blind media placeholders when no actual image was uploaded
-                    if not event.media and _BLIND_MEDIA_PLACEHOLDER_RE.match(clean_text):
-                        return ProcessOutcome(
-                            accepted=True,
-                            ambient_only=True,
-                            reason="media_placeholder_without_image",
-                        )
-
-                    if gs.get("auto_url_summary"):
-                        urls = extract_urls(normalized_event_text)
-                        if urls:
-                            auto_url = urls[0]
-
-                    if auto_url is None:
-                        persona_aliases, _ = load_persona_meta(self.config.personas_dir, persona)
-                        cand_terms = build_dynamic_candidate_terms(
-                            self_nick=self._self_nick,
-                            persona_aliases=persona_aliases,
-                        )
-                        alias_hit = matches_candidate_terms(clean_text, cand_terms)
-                        if (
-                            alias_hit
-                            and not is_stale_event
-                            and detect_feature_request(clean_text)
-                        ):
-                            self.lesson_store.record_feedback(
-                                scope_id=scope.scope_id,
-                                event_id=event.event_id,
-                                actor_id=actor.user_id,
-                                signal_kind="explicit_feature_request",
-                                signal_note="group_alias_feature_suggestion",
-                                attribution="unattributed",
-                            )
-
-                        dialog_key = (scope.scope_id, actor.user_id)
+                if decision.session_action == "ambient":
+                    # 0-cost ambient complaint capture if user pushed back right after a bot reply
+                    amb_sig = detect_feedback_signal(clean_text)
+                    if amb_sig:
                         with self._rate_lock:
-                            in_dialog = now_rt <= self._active_dialog_until.get(dialog_key, 0.0)
-                            if in_dialog and _DISMISS_DIALOG_RE.match(clean_text):
-                                self._active_dialog_until.pop(dialog_key, None)
-                                in_dialog = False
-
-                        if alias_hit:
-                            planner_trigger = "alias_hit"
-                        elif in_dialog:
-                            planner_trigger = "active_dialog"
-                        elif bool(gs.get("free_reply")):
-                            planner_trigger = "free_reply"
-                        elif bool(gs.get("proactive_enabled")) and not is_stale_event:
-                            with self._rate_lock:
-                                last_p = self._last_proactive_reply_at.get(scope.scope_id, 0.0)
-                                if (now_rt - last_p) >= float(self.config.proactive_cooldown_s):
-                                    cnt = self._ambient_since_probe.get(scope.scope_id, 0) + 1
-                                    if cnt >= int(self.config.ambient_probe_every_n):
-                                        self._ambient_since_probe[scope.scope_id] = 0
-                                        planner_trigger = "ambient_bubble"
-                                    else:
-                                        self._ambient_since_probe[scope.scope_id] = cnt
-
-                        if planner_trigger is None:
-                            # 0-cost ambient complaint capture if user pushed back right after a bot reply
-                            amb_sig = detect_feedback_signal(clean_text)
-                            if amb_sig:
-                                with self._rate_lock:
-                                    last_bot = self._last_bot_reply_at.get(scope.scope_id, 0.0)
-                                if (now_rt - last_bot) <= 180.0:
-                                    conn.execute(
-                                        """
-                                        INSERT INTO feedback_events (
-                                            scope_id, event_id, turn_id, actor_id,
-                                            lesson_refs_json, observed_ops_json,
-                                            signal_kind, signal_note, attribution, reviewed, created_at
-                                        ) VALUES (?, ?, '', ?, '[]', '[]', ?, 'ambient_post_reply_complaint', 'unattributed', 0, ?)
-                                        """,
-                                        (scope.scope_id, event.event_id, actor.user_id, amb_sig, now_rt),
-                                    )
-                            return ProcessOutcome(accepted=True, ambient_only=True, reason="group_ambient_recorded")
+                            last_bot = self._last_bot_reply_at.get(scope.scope_id, 0.0)
+                        if (now_rt - last_bot) <= 180.0:
+                            conn.execute(
+                                """
+                                INSERT INTO feedback_events (
+                                    scope_id, event_id, turn_id, actor_id,
+                                    lesson_refs_json, observed_ops_json,
+                                    signal_kind, signal_note, attribution, reviewed, created_at
+                                ) VALUES (?, ?, '', ?, '[]', '[]', ?, 'ambient_post_reply_complaint', 'unattributed', 0, ?)
+                                """,
+                                (scope.scope_id, event.event_id, actor.user_id, amb_sig, now_rt),
+                            )
+                    self.heartflow.finish_turn(scope.scope_id, replied=False)
+                    return ProcessOutcome(
+                        accepted=True,
+                        ambient_only=True,
+                        reason="group_ambient_recorded",
+                    )
 
                 allow_semantic_skip = planner_trigger is not None
 
@@ -1381,17 +1440,16 @@ class SessionRuntime:
                     reason="coalesced_into_empty_mention",
                 )
 
-            quiet_s = max(
-                0.05,
-                min(
-                    max(0.05, float(self.config.burst_max_wait_s)),
-                    max(
-                        float(self.config.burst_quiet_s),
-                        float(self.config.empty_mention_quiet_s),
-                    ),
-                ),
+            debounce = self.heartflow.plan_debounce(
+                scope.scope_id,
+                is_group=True,
+                is_empty_mention=True,
+                first_at=t_mono_e,
+                last_at=t_mono_e,
+                same_author=True,
             )
-            max_wait_s = max(quiet_s, float(self.config.burst_max_wait_s))
+            quiet_s = debounce.quiet_s
+            max_wait_s = debounce.max_wait_s
             with self._empty_mention_cond:
                 buf_e = self._empty_mention_buffers.get(empty_bkey)
                 while buf_e is not None:
@@ -1407,6 +1465,14 @@ class SessionRuntime:
             empty_debounce_handled = True
             follow_texts = [t for t in (drained_e.texts if drained_e else []) if t]
             follow_media = list(drained_e.media if drained_e else [])
+            heartflow_batch_size = max(
+                1, 1 + len(follow_texts) + len(follow_media)
+            )
+            heartflow_batch_span_s = (
+                max(0.0, drained_e.last_at - drained_e.first_at)
+                if drained_e is not None
+                else 0.0
+            )
             if follow_texts or follow_media:
                 merged_empty_text = _merge_burst_texts(follow_texts)
                 if merged_empty_text:
@@ -1442,6 +1508,18 @@ class SessionRuntime:
             bkey = (scope.scope_id, actor.user_id)
             norm_prompt = _normalize_dedup_text(clean_text) if prompt_dedup_eligible else ""
             t_mono = time.monotonic()
+            burst_arrival = self._heartflow_arrival(
+                scope_id=scope.scope_id,
+                sender_id=actor.user_id,
+                text=clean_text,
+                at_mono=t_mono,
+                at_wall=time.time(),
+                is_mention=event.mentioned,
+                is_quote_bot=refer_is_bot,
+                is_media=bool(event.media),
+                is_pure_emoji=is_pure_emoji_text(clean_text),
+                has_url=bool(extract_urls(clean_text)),
+            )
             group_coalesced = False
             group_prompt_dup = False
             with self._burst_cond:
@@ -1459,6 +1537,7 @@ class SessionRuntime:
                     )
                     existing.last_at = t_mono
                     existing.coalesced_task_ids.append(task_id)
+                    self.heartflow.note_arrival(scope.scope_id, burst_arrival)
                     self._burst_cond.notify_all()
                     is_leader = False
                 else:
@@ -1486,6 +1565,7 @@ class SessionRuntime:
                         )
                         peer_buf.last_at = t_mono
                         peer_buf.coalesced_task_ids.append(task_id)
+                        self.heartflow.note_arrival(scope.scope_id, burst_arrival)
                         self._burst_cond.notify_all()
                         is_leader = False
                         group_coalesced = True
@@ -1527,8 +1607,16 @@ class SessionRuntime:
                 return ProcessOutcome(accepted=True, ambient_only=True, reason=done_reason)
 
             # Leader: wait for quiet window (up to burst_max_wait_s), then drain merged batch atomically
-            quiet_s = max(0.05, float(self.config.burst_quiet_s))
-            max_wait_s = max(quiet_s, float(self.config.burst_max_wait_s))
+            debounce = self.heartflow.plan_debounce(
+                scope.scope_id,
+                is_group=True,
+                is_empty_mention=False,
+                first_at=buf.first_at,
+                last_at=buf.last_at,
+                same_author=True,
+            )
+            quiet_s = debounce.quiet_s
+            max_wait_s = debounce.max_wait_s
             with self._burst_cond:
                 while True:
                     cur = time.monotonic()
@@ -1547,6 +1635,8 @@ class SessionRuntime:
             coalesced_mentioned = drained.mentioned
             allow_semantic_skip = drained.allow_semantic_skip
             planner_trigger = None if (coalesced_mentioned or not allow_semantic_skip) else drained.planner_trigger
+            heartflow_batch_size = max(1, len(drained.texts))
+            heartflow_batch_span_s = max(0.0, drained.last_at - drained.first_at)
             if drained.co_senders:
                 coalesced_co_senders = list(drained.co_senders)
         elif not empty_debounce_handled and prompt_dedup_eligible:
@@ -1852,25 +1942,39 @@ class SessionRuntime:
             try:
                 # Stage 1 (Left-Brain ReplyPlanner): independent read-the-room gate for non-explicit group probes
                 if scope.scope_type == "group" and planner_trigger is not None and matched is None:
-                    # Re-check proactive cooldown inside scope lock so concurrent probes never double-fire
+                    # Re-check proactive cooldown / soft readiness inside scope lock so concurrent
+                    # probes never double-fire back-to-back.
+                    proactive_blocked = False
                     if planner_trigger in ("group_repeater", "ambient_bubble"):
-                        with self._rate_lock:
-                            last_p = self._last_proactive_reply_at.get(scope.scope_id, 0.0)
-                        if (time.time() - last_p) < float(self.config.proactive_cooldown_s):
-                            if claimed_group_prompt:
-                                self._release_group_prompt(scope.scope_id, actor.user_id, claimed_prompt_text)
-                            with self.db.transaction() as conn:
-                                now_d = time.time()
+                        if self.heartflow.mode != "soft":
+                            with self._rate_lock:
+                                last_p = self._last_proactive_reply_at.get(scope.scope_id, 0.0)
+                            proactive_blocked = (time.time() - last_p) < float(self.config.proactive_cooldown_s)
+                        elif planner_trigger == "ambient_bubble":
+                            fresh_facts = self.heartflow.snapshot(
+                                scope.scope_id, sender_id=actor.user_id
+                            )
+                            proactive_blocked = (
+                                fresh_facts.view_probability <= 0.0
+                                or (fresh_facts.view_probability * fresh_facts.proactive_readiness)
+                                < self.heartflow.config.view_floor
+                            )
+                    if proactive_blocked:
+                        if claimed_group_prompt:
+                            self._release_group_prompt(scope.scope_id, actor.user_id, claimed_prompt_text)
+                        with self.db.transaction() as conn:
+                            now_d = time.time()
+                            conn.execute(
+                                "UPDATE inbox_tasks SET status = 'done', error = 'proactive_cooldown', updated_at = ? WHERE task_id = ?",
+                                (now_d, task_id),
+                            )
+                            for btid in batched_task_ids:
                                 conn.execute(
-                                    "UPDATE inbox_tasks SET status = 'done', error = 'proactive_cooldown', updated_at = ? WHERE task_id = ?",
-                                    (now_d, task_id),
+                                    "UPDATE inbox_tasks SET status = 'done', error = 'batched_single_flight', updated_at = ? WHERE task_id = ?",
+                                    (now_d, btid),
                                 )
-                                for btid in batched_task_ids:
-                                    conn.execute(
-                                        "UPDATE inbox_tasks SET status = 'done', error = 'batched_single_flight', updated_at = ? WHERE task_id = ?",
-                                        (now_d, btid),
-                                    )
-                            return ProcessOutcome(accepted=True, ambient_only=True, reason="proactive_cooldown")
+                        self.heartflow.finish_turn(scope.scope_id, replied=False)
+                        return ProcessOutcome(accepted=True, ambient_only=True, reason="proactive_cooldown")
 
                     persona_aliases_p, _ = load_persona_meta(self.config.personas_dir, persona)
                     bot_names = tuple(
@@ -1879,6 +1983,14 @@ class SessionRuntime:
                     roster_line = format_member_roster(memory)
                     recent_ambient = history.load_recent_ambient(exclude_event_id=event.event_id, limit=40)
                     folded_lines = fold_ambient_messages_for_view(recent_ambient, max_output=25)
+                    planner_facts = None
+                    if self.heartflow.mode == "soft":
+                        planner_facts = self.heartflow.snapshot(
+                            scope.scope_id,
+                            batch_size=heartflow_batch_size,
+                            batch_span_s=heartflow_batch_span_s,
+                            sender_id=actor.user_id,
+                        )
                     planner_decision = self.reply_planner.decide(
                         scope_id=scope.scope_id,
                         group_name=scope.display_name or scope.conversation_id,
@@ -1889,6 +2001,7 @@ class SessionRuntime:
                         message_text=clean_text,
                         trigger=planner_trigger,
                         timeout_s=min(15.0, float(self.config.turn_timeout_s)),
+                        facts=planner_facts,
                     )
                     # sticker_only is a Left-Brain action that bypasses ContextBuilder/AgentLoop
                     # entirely: at most one image is dispatched, and only for proactive triggers.
@@ -1923,6 +2036,7 @@ class SessionRuntime:
                                         "UPDATE inbox_tasks SET status = 'done', error = 'batched_single_flight', updated_at = ? WHERE task_id = ?",
                                         (now_d, btid),
                                     )
+                            self.heartflow.finish_turn(scope.scope_id, replied=False)
                             return ProcessOutcome(
                                 accepted=True,
                                 ambient_only=True,
@@ -1952,6 +2066,7 @@ class SessionRuntime:
                                             "UPDATE inbox_tasks SET status = 'pending', error = '', updated_at = ? WHERE task_id = ? AND status = 'claimed'",
                                             (now_d, btid),
                                         )
+                                self.heartflow.finish_turn(scope.scope_id, replied=False)
                                 return ProcessOutcome(
                                     accepted=True,
                                     rate_limited=True,
@@ -2001,6 +2116,12 @@ class SessionRuntime:
                                     (now_d, btid),
                                 )
                         now_done = time.time()
+                        self.heartflow.mark_reply(
+                            scope.scope_id,
+                            proactive=planner_trigger in ("group_repeater", "ambient_bubble"),
+                            sender_id=actor.user_id,
+                        )
+                        self.heartflow.finish_turn(scope.scope_id, replied=True)
                         with self._rate_lock:
                             self._last_bot_reply_at[scope.scope_id] = now_done
                             self._ambient_since_probe[scope.scope_id] = 0
@@ -2033,6 +2154,7 @@ class SessionRuntime:
                                     "UPDATE inbox_tasks SET status = 'done', error = 'batched_single_flight', updated_at = ? WHERE task_id = ?",
                                     (now_d, btid),
                                 )
+                        self.heartflow.finish_turn(scope.scope_id, replied=False)
                         return ProcessOutcome(
                             accepted=True,
                             ambient_only=True,
@@ -2059,6 +2181,7 @@ class SessionRuntime:
                                         "UPDATE inbox_tasks SET status = 'pending', error = '', updated_at = ? WHERE task_id = ? AND status = 'claimed'",
                                         (now_d, btid),
                                     )
+                            self.heartflow.finish_turn(scope.scope_id, replied=False)
                             return ProcessOutcome(
                                 accepted=True,
                                 rate_limited=True,
@@ -2191,6 +2314,8 @@ class SessionRuntime:
                 and self._is_duplicate_outbound(scope.scope_id, loop_res.final_text)
             ):
                 if planner_trigger in ("group_repeater", "ambient_bubble"):
+                    self.heartflow.mark_reply(scope.scope_id, proactive=True)
+                    self.heartflow.finish_turn(scope.scope_id, replied=False)
                     with self._rate_lock:
                         self._last_proactive_reply_at[scope.scope_id] = time.time()
                         self._ambient_since_probe[scope.scope_id] = 0
@@ -2373,6 +2498,12 @@ class SessionRuntime:
             if scope.scope_type == "group":
                 if loop_res.final_text:
                     self._record_outbound_text(scope.scope_id, loop_res.final_text)
+                self.heartflow.mark_reply(
+                    scope.scope_id,
+                    proactive=planner_trigger in ("group_repeater", "ambient_bubble"),
+                    sender_id=actor.user_id,
+                )
+                self.heartflow.finish_turn(scope.scope_id, replied=True)
                 with self._rate_lock:
                     # Reset ambient bubble counter on any bot reply so it never fires right after speaking
                     self._ambient_since_probe[scope.scope_id] = 0

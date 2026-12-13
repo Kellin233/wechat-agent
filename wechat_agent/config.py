@@ -79,6 +79,14 @@ class AgentConfig:
     sandbox_ttl_s: int = 900
     sandbox_timeout_s: int = 20
 
+    # Layer-0 Heartflow. Appended last so positional construction of all
+    # pre-existing fields stays backward compatible. Dataclass default stays
+    # `legacy`; only `from_env()` defaults to `soft`.
+    heartflow_mode: str = "legacy"
+    heartflow_talk_value: float = 0.85
+    heartflow_view_floor: float = 0.20
+    heartflow_silence_wake: bool = False
+
     @property
     def db_path(self) -> Path:
         return self.data_dir / "agent.db"
@@ -97,6 +105,19 @@ class AgentConfig:
             _load_dotenv(env_file)
         else:
             _load_dotenv(Path.cwd() / ".env")
+
+        heartflow_mode = os.getenv("AGENT_HEARTFLOW_MODE", "soft").strip().lower()
+        if heartflow_mode not in ("legacy", "shadow", "soft"):
+            heartflow_mode = "soft"
+        heartflow_talk_value = max(
+            0.0, min(1.0, float(os.getenv("AGENT_HEARTFLOW_TALK_VALUE", "0.85")))
+        )
+        heartflow_view_floor = max(
+            0.0, min(1.0, float(os.getenv("AGENT_HEARTFLOW_VIEW_FLOOR", "0.20")))
+        )
+        heartflow_silence_wake = os.getenv(
+            "AGENT_HEARTFLOW_SILENCE_WAKE", "0"
+        ).strip().lower() in ("1", "true", "on", "yes")
 
         return cls(
             provider=os.getenv("AGENT_PROVIDER", "codex").strip().lower(),
@@ -132,6 +153,10 @@ class AgentConfig:
             output_dedup_window_s=float(os.getenv("AGENT_OUTPUT_DEDUP_WINDOW_S", "45")),
             group_prompt_dedup_window_s=float(os.getenv("AGENT_GROUP_PROMPT_DEDUP_WINDOW_S", "15")),
             planner_model=os.getenv("AGENT_PLANNER_MODEL", "").strip(),
+            heartflow_mode=heartflow_mode,
+            heartflow_talk_value=heartflow_talk_value,
+            heartflow_view_floor=heartflow_view_floor,
+            heartflow_silence_wake=heartflow_silence_wake,
             in_dialog_window_s=float(os.getenv("AGENT_IN_DIALOG_WINDOW_S", "120")),
             proactive_cooldown_s=float(os.getenv("AGENT_PROACTIVE_COOLDOWN_S", "60")),
             repeater_min_senders=max(2, int(os.getenv("AGENT_REPEATER_MIN_SENDERS", "3"))),
