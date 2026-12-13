@@ -186,24 +186,25 @@ if check_health 15; then
   echo "${NEW_SHA}" > "${DEPLOYED_SHA_FILE}"
   rm -f "${FAILED_SHA_FILE}"
 
-  # Build human-readable change details (commit list + changed files stat)
+  # Build clean, phone-friendly Chinese release note
   if [[ -n "${PREV_SHA}" ]] && git -C "${STAGING_DIR}" cat-file -e "${PREV_SHA}^{commit}" 2>/dev/null; then
-    COMMIT_LIST="$(git -C "${STAGING_DIR}" log --no-merges --pretty=format:'• %h %s' "${PREV_SHA}..${NEW_SHA}" | head -n 5)"
-    DIFF_STAT="$(git -C "${STAGING_DIR}" diff --stat "${PREV_SHA}..${NEW_SHA}" | head -n 8)"
+    COMMIT_LIST="$(git -C "${STAGING_DIR}" log --no-merges --pretty=format:'• %s' "${PREV_SHA}..${NEW_SHA}" | head -n 4)"
+    CHANGED_FILES="$(git -C "${STAGING_DIR}" diff --name-only "${PREV_SHA}..${NEW_SHA}" | head -n 6 | tr '\n' '、' | sed 's/、$//')"
+    SHORTSTAT="$(git -C "${STAGING_DIR}" diff --shortstat "${PREV_SHA}..${NEW_SHA}" | sed 's/^ *//')"
   else
-    COMMIT_LIST="• ${SHORT_NEW} ${COMMIT_SUBJECT}"
-    DIFF_STAT="$(git -C "${STAGING_DIR}" show --stat --format='' "${NEW_SHA}" | head -n 8)"
+    COMMIT_LIST="• ${COMMIT_SUBJECT}"
+    CHANGED_FILES="$(git -C "${STAGING_DIR}" show --name-only --format='' "${NEW_SHA}" | head -n 6 | tr '\n' '、' | sed 's/、$//')"
+    SHORTSTAT=""
   fi
 
-  MSG="✅ 自动部署上线 (${SHORT_NEW})
-【变更内容】
+  MSG="✅ Bot 已自动更新上线（${SHORT_NEW}）
+【做了什么修改】
 ${COMMIT_LIST}
-【涉及文件】
-${DIFF_STAT}
-【验证】${TEST_SUMMARY}，/health 探活正常。"
+【影响范围】${CHANGED_FILES:-无文件变更}${SHORTSTAT:+（${SHORTSTAT}）}
+【线上状态】测试全过（${TEST_SUMMARY}），服务正常在线。"
   if [[ -n "${ADAPTER_CHANGED}" ]]; then
     MSG="${MSG}
-⚠️ 注意：本次包含 adapters/ 改动，请按需同步 Windows 端。"
+⚠️ 提醒：本次包含 Windows 端适配改动，需同步虚拟机。"
   fi
   notify_admin "${MSG}"
   echo "[deploy] Deployed ${SHORT_NEW} successfully."

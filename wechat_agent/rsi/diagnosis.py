@@ -681,8 +681,10 @@ def collect_anonymized_signal_bundles(
                         next_idx += 1
                     label = speaker_map[skey]
                 ts = datetime.fromtimestamp(float(m["source_time"] or created_at), TZ_CN).strftime("%H:%M")
+                raw_msg = str(m["content"] or "")
+                preview_msg = raw_msg[:600] + "…(体检预览截断，非原回复截断)" if len(raw_msg) > 600 else raw_msg
                 clean_content = sanitize_for_llm(
-                    str(m["content"] or "")[:240],
+                    preview_msg,
                     runtime_names=runtime_names,
                     bot_names=bot_names,
                 )
@@ -726,7 +728,8 @@ def _turn_line(
 ) -> str:
     ts = datetime.fromtimestamp(float(row["source_time"] or 0.0), TZ_CN).strftime("%H:%M")
     raw = str(row["content"] or "").strip()
-    clean = sanitize_for_llm(raw[:240], runtime_names=runtime_names, bot_names=bot_names)
+    preview = raw[:600] + "…(体检预览截断，非原回复截断)" if len(raw) > 600 else raw
+    clean = sanitize_for_llm(preview, runtime_names=runtime_names, bot_names=bot_names)
     if not clean and str(row["media_id"] or ""):
         clean = "[图片]"
     return f"[{ts} {label}] {clean}".strip()
