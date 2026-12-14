@@ -131,6 +131,59 @@ def test_context_py_stays_feature_agnostic_and_within_prompt_budget(tmp_path: Pa
     db.close()
 
 
+def test_system_prompt_documents_auto_merge_forward_boundary_without_new_tool(tmp_path: Path) -> None:
+    """Issue #24: model must know merge-forward is an automatic platform delivery mode, not a tool."""
+    db = Database(tmp_path / "merge_forward_prompt.db")
+    scope = Scope(
+        "group",
+        "group:synth-group-24",
+        "synth-group-24",
+        display_name="合成测试群",
+    )
+    actor = Actor("user", "u_synth_24", "合成用户")
+    cb = ContextBuilder(REPO_ROOT / "personas", skills_dir=REPO_ROOT / "skills")
+    built = cb.build_context(
+        scope=scope,
+        actor=actor,
+        event=InboundEvent(
+            "e24",
+            "synth-group-24",
+            True,
+            "u_synth_24",
+            "合成用户",
+            "你能手动合并转发指定聊天记录吗？",
+            True,
+        ),
+        persona_name="klee",
+        memory=ScopedMemory(db, scope),
+        history=ScopedHistory(db, scope),
+    )
+    instructions = built.system_instructions
+    assert "合并转发" in instructions
+    assert "两张及以上图片/视频" in instructions
+    assert "自动打包为合并转发" in instructions
+    assert "自动投递方式" in instructions and "非工具" in instructions
+    assert "不能手动创建或挑选任意记录" in instructions
+    assert "被问及能力时如实说明" in instructions
+    assert len(instructions) <= 1500, (
+        f"System instructions exceeded 1500 chars ({len(instructions)})"
+    )
+
+    # No merge-forward LLM tool is introduced; the base verb surface stays exactly 8.
+    reg = _build_registry()
+    for actor_case in (
+        Actor("user", "u_synth_24", "合成用户", is_admin=False),
+        Actor("user", "synth_admin_24", "合成管理员", is_admin=True),
+    ):
+        visible = sorted(
+            t["function"]["name"]
+            for t in reg.llm_tool_schemas(scope=scope, actor=actor_case)
+        )
+        assert visible == EXPECTED_CORE_VERBS
+        assert not any("merge_forward" in name or "forward" in name for name in visible)
+    db.close()
+
+
 def test_canonical_tool_migration_and_allow_tools_false_hard_block(tmp_path: Path) -> None:
     # 1. Verify legacy tool names in disabled_tools_json, member_grants, and lessons migrate cleanly on DB open
     db_path = tmp_path / "migrate.db"
