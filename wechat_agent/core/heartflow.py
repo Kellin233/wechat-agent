@@ -134,7 +134,7 @@ class HeartflowConfig:
                 getattr(cfg, "empty_mention_quiet_s", 2.5)
             ),
             dialog_half_life_s=(
-                0.0 if in_dialog <= 0 else max(1.0, in_dialog)
+                0.0 if in_dialog <= 0 else max(1.0, in_dialog / (math.log(1.0 / 0.35) / math.log(2.0)))
             ),
         )
 

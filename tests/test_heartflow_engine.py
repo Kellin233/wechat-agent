@@ -565,3 +565,65 @@ def test_soft_empty_mention_preserves_empty_mention_wait_floor() -> None:
     )
     assert plan.quiet_s >= 2.5
     assert plan.max_wait_s >= plan.quiet_s
+
+
+def test_decorated_group_nickname_mention_strip_and_quote_match(tmp_path: Path) -> None:
+    from wechat_agent.core.session import _matches_bot_display_name
+
+    runtime, _, planner_provider = _make_runtime(
+        tmp_path,
+        mode="soft",
+        planner_responses=[LLMResponse(content='{"action":"skip","reason":"already_answered"}')],
+        reply_responses=[],
+    )
+    runtime.sync_heartbeat(startup=False, self_nick="星际派蒙")
+    assert runtime._strip_mention("@星际派蒙（升级中）") == ""
+    assert runtime._strip_mention("@星际派蒙（升级中）\u2005") == ""
+    assert runtime._strip_mention("@星际派蒙（升级中）\u2005 帮我看看 @小张\u2005 发的图") == "帮我看看 @小张\u2005 发的图"
+    assert _matches_bot_display_name("星际派蒙（升级中）", {"星际派蒙"}) is True
+    assert _matches_bot_display_name("星际派蒙(维护中)", {"星际派蒙"}) is True
+    assert _matches_bot_display_name("小张", {"星际派蒙"}) is False
+
+    # Bare decorated @ mention must enter empty_mention Left-Brain gate, NOT reply to "（升级中）"
+    outcome = runtime.handle_event(
+        InboundEvent(
+            event_id="dec-at-1",
+            conversation_id="g-heartflow@chatroom",
+            is_group=True,
+            sender_id="u1",
+            sender_name="Alice",
+            text="@星际派蒙（升级中）",
+            mentioned=True,
+        )
+    )
+    assert outcome.ambient_only is True
+    assert len(planner_provider.calls) == 1
+    assert "触发信号：empty_mention" in planner_provider.calls[0]["messages"][-1]["content"]
+    runtime.db.close()
+
+
+def test_dialog_half_life_matches_in_dialog_window_s() -> None:
+    cfg = HeartflowConfig.from_agent_config(
+        AgentConfig(heartflow_mode="soft", in_dialog_window_s=60.0)
+    )
+    clock = FakeClock()
+    engine = HeartflowEngine(cfg, clock=clock.mono, wall_clock=clock.wall)
+    scope = "group:g1@chatroom"
+    engine.mark_reply(scope, proactive=False, sender_id="u1")
+
+    clock.advance(55.0)
+    d_in = engine.observe(
+        scope,
+        Arrival(at_mono=clock.mono(), at_wall=clock.wall(), sender_id="u1", text="继续问"),
+        GroupSignals(),
+    )
+    assert d_in.trigger == "active_dialog"
+
+    clock.advance(10.0)  # total 65s > 60s window
+    d_out = engine.observe(
+        scope,
+        Arrival(at_mono=clock.mono(), at_wall=clock.wall(), sender_id="u1", text="问个其他事"),
+        GroupSignals(),
+    )
+    assert d_out.trigger is None
+    assert d_out.facts.dialog_momentum < 0.35

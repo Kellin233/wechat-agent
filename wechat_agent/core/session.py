@@ -103,6 +103,22 @@ def _stronger_planner_trigger(
 ) -> PlannerTrigger | None:
     return a if _PLANNER_TRIGGER_RANK.get(a, 99) <= _PLANNER_TRIGGER_RANK.get(b, 99) else b
 
+_BOT_NICK_SUFFIX_CHARS = frozenset("（([【-_|｜· ")
+
+
+def _matches_bot_display_name(candidate: str, bot_names: set[str]) -> bool:
+    """Match exact bot name or decorated group nickname like `原神派蒙（升级中）`."""
+    c = (candidate or "").strip().lower()
+    if not c or not bot_names:
+        return False
+    if c in bot_names:
+        return True
+    for base in bot_names:
+        if len(base) >= 2 and c.startswith(base) and c[len(base)] in _BOT_NICK_SUFFIX_CHARS:
+            return True
+    return False
+
+
 _DISMISS_DIALOG_RE = re.compile(r"^(?:没事了|退下吧?|闭嘴|好了没事|拜拜|先不用了|安静)[。！!~～\s]*$")
 _BLIND_MEDIA_PLACEHOLDER_RE = re.compile(
     r"^\[(?:表情包|图片|动画表情|用户发送了一个表情包|用户发送了一张图片|用户发送了一个动画表情[^\]]*|用户发送了一张图片[^\]]*)\]$"
@@ -516,7 +532,15 @@ class SessionRuntime:
     def _strip_mention(self, text: str) -> str:
         s = text.strip()
         if self._self_nick:
-            s = re.sub(rf"@{re.escape(self._self_nick)}[\u2005\s]*", "", s).strip()
+            # Strip both exact `@self_nick` and decorated group nicknames like `@原神派蒙（升级中）`
+            # or `@原神派蒙 (维护中)` up to WeChat's `\u2005` / whitespace separator, without touching
+            # mentions of other group members.
+            escaped = re.escape(self._self_nick)
+            s = re.sub(
+                rf"@{escaped}(?:\s*[（(\[【][^）)\]】\n]{{0,24}}[）)\]】])?[^\s\u2005]*[\u2005\s]*",
+                "",
+                s,
+            ).strip()
         return s
 
     def _group_settings(self, scope_id: str) -> dict[str, Any]:
@@ -1036,11 +1060,13 @@ class SessionRuntime:
                     if n and n.strip()
                 }
                 if bot_quote_names:
-                    if parsed.refer_sender_name and parsed.refer_sender_name.strip().lower() in bot_quote_names:
+                    if parsed.refer_sender_name and _matches_bot_display_name(
+                        parsed.refer_sender_name, bot_quote_names
+                    ):
                         refer_is_bot = True
                     elif raw_msg_type == "legacy_text":
                         m_q = _LEGACY_QUOTE_SENDER_RE.search(normalized_event_text)
-                        if m_q and m_q.group(1).strip().lower() in bot_quote_names:
+                        if m_q and _matches_bot_display_name(m_q.group(1), bot_quote_names):
                             refer_is_bot = True
 
             media_id = ""
