@@ -1441,7 +1441,15 @@ def main() -> None:
                 except Exception:
                     pass
             if refresh or cur is None or too_narrow:
-                gui_holder["gui"] = WeChatGUI()
+                g = WeChatGUI()
+                # Bind our already-verified WeChatDB directly so guia._get_db() never stalls
+                # ~155s enumerating Weixin.exe handles via psutil.Process(pid).open_files().
+                try:
+                    g._cached_db = db
+                    g._get_db = lambda _db=db: _db
+                except Exception:
+                    pass
+                gui_holder["gui"] = g
             return gui_holder["gui"]
 
     img_key_backoff_until = {"ts": 0.0}
@@ -2459,9 +2467,45 @@ def main() -> None:
     )
     hb_worker.start()
 
+    stall_since: dict[str, tuple[int, float]] = {}
+    last_wd_check = time.time()
     try:
         while True:
             time.sleep(1)
+            now_wd = time.time()
+            if (now_wd - last_wd_check) < 15.0:
+                continue
+            last_wd_check = now_wd
+            # Watchdog 1: listener poll thread died unexpectedly
+            l_th = getattr(listener, "_thread", None)
+            if l_th is not None and not l_th.is_alive():
+                print("[watchdog] listener thread stopped unexpectedly; exiting for restart", flush=True)
+                os._exit(2)
+            # Watchdog 2: WeChatDB has newer messages than listener watermark for >45s with idle queue
+            try:
+                wm_map = listener.watermark
+                with groups_lock:
+                    watch_cids = [TARGET, *sorted(attached_groups)]
+                for cid in watch_cids:
+                    rows = db.get_messages(cid, limit=1)
+                    if not rows:
+                        continue
+                    latest_seq = int(rows[0].get("sort_seq") or 0)
+                    cur_wm = int(wm_map.get(cid, 0) or 0)
+                    if latest_seq > cur_wm and cur_wm > 0 and inbound_queue.empty():
+                        prev = stall_since.get(cid)
+                        if prev is None or prev[0] != cur_wm:
+                            stall_since[cid] = (cur_wm, now_wd)
+                        elif (now_wd - prev[1]) >= 45.0:
+                            print(
+                                f"[watchdog] listener stalled on {cid}: wm={cur_wm} latest={latest_seq} for {now_wd - prev[1]:.0f}s; exiting for restart",
+                                flush=True,
+                            )
+                            os._exit(2)
+                    else:
+                        stall_since.pop(cid, None)
+            except Exception:
+                pass
     except KeyboardInterrupt:
         listener.stop()
         print("[adapter] stopped", flush=True)
