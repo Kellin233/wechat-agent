@@ -239,6 +239,36 @@ def test_read_time_folding_and_forward_xml_parsing() -> None:
     assert parsed is not None and parsed.msg_type == "forward"
     assert "[Alice] 第一句" in parsed.content and "[Bob] [图片]" in parsed.content
 
+    # Deeply nested matryoshka forwarded chat log (datatype=17 with <recordxml>)
+    nested_fwd_xml = (
+        "<msg><appmsg><type>19</type><title>群聊的聊天记录</title>"
+        "<des>Nemo_: [聊天记录]</des>"
+        "<recorditem><![CDATA[<recordinfo><datalist count='1'>"
+        "<dataitem datatype='17'><datatitle>群聊的聊天记录</datatitle><sourcename>Nemo_</sourcename>"
+        "<recordxml><recordinfo><datalist count='2'>"
+        "<dataitem datatype='1'><sourcename>Alice</sourcename><datadesc>JEPA 论文很强</datadesc></dataitem>"
+        "<dataitem datatype='1'><sourcename>Bob</sourcename><datadesc>视觉世界模型要起飞了</datadesc></dataitem>"
+        "</datalist></recordinfo></recordxml>"
+        "</dataitem></datalist></recordinfo>]]></recorditem></appmsg></msg>"
+    )
+    nested_parsed = parse_wechat_appmsg_xml(nested_fwd_xml)
+    assert nested_parsed is not None and nested_parsed.msg_type == "forward"
+    assert "[Nemo_] [嵌套聊天记录] 群聊的聊天记录（共2条）" in nested_parsed.content
+    assert "  [Alice] JEPA 论文很强" in nested_parsed.content
+    assert "  [Bob] 视觉世界模型要起飞了" in nested_parsed.content
+
+    # Quoting a nested forwarded chat log preserves full unpacked text (not truncated to 300 chars)
+    quote_fwd_xml = (
+        "<msg><appmsg><type>57</type><title>@bot 总结一下</title>"
+        "<refermsg><type>49</type><displayname>Alice</displayname><svrid>999</svrid>"
+        f"<content>{nested_fwd_xml.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')}</content>"
+        "</refermsg></appmsg></msg>"
+    )
+    quoted = parse_wechat_appmsg_xml(quote_fwd_xml)
+    assert quoted is not None and quoted.msg_type == "quote"
+    assert "JEPA 论文很强" in quoted.refer_fallback
+    assert "视觉世界模型要起飞了" in quoted.refer_fallback
+
 
 def test_core_primitives_search_history_inspect_media_and_skills(tmp_path: Path) -> None:
     img_path = tmp_path / "data" / "media" / "img_cafe.jpg"

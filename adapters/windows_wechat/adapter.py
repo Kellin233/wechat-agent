@@ -422,7 +422,28 @@ def merge_forward_via_staging(
         if toolbar is None:
             return {"status": "error", "message": "multiselect_toolbar_not_found"}
 
-        # 4. Check the latest `expected_msgs` message rows (bottom-most is auto-checked by 多选)
+        # 4. Check the latest `expected_msgs` message rows using visual green-checkbox detection
+        #    and proper Windows wheel units (+120 = 1 notch up toward history).
+        from PIL import ImageGrab as _IG
+
+        def _row_is_checked_green(left_x: int, vis_top: int, vis_bot: int) -> bool:
+            """Detect WeChat's green multi-select checkmark circle in the left margin of a row."""
+            try:
+                x1 = max(0, int(left_x) + 4)
+                x2 = max(x1 + 8, int(left_x) + 46)
+                y1 = max(0, int(vis_top))
+                y2 = max(y1 + 8, int(vis_bot))
+                shot = _IG.grab(bbox=(x1, y1, x2, y2)).convert("RGB")
+                green_px = 0
+                for r, g, b in shot.getdata():
+                    if g > 140 and (g - r) > 35 and (g - b) > 35:
+                        green_px += 1
+                        if green_px >= 12:
+                            return True
+                return False
+            except Exception:
+                return False
+
         def _visible_chat_rows():
             lst = uia._message_list(win)
             if lst is None:
@@ -437,74 +458,80 @@ def merge_forward_via_staging(
                     if cn in ("mmui::ChatItemView", "mmui::ChatSystemInfoItemView"):
                         continue
                     br = ch.BoundingRectangle
-                    if br.bottom - br.top < 36:
+                    vis_top = max(int(br.top), int(lbr.top) + 6)
+                    vis_bot = min(int(br.bottom), int(lbr.bottom) - 6)
+                    if vis_bot - vis_top < 32:
                         continue
-                    cy = (br.top + br.bottom) // 2
-                    if cy < lbr.top + 8 or cy > lbr.bottom - 8:
-                        continue
-                    out.append((br.bottom, ch, br))
+                    out.append((vis_bot, ch, br, vis_top, vis_bot))
                 except Exception:
                     continue
             out.sort(key=lambda t: t[0], reverse=True)
             return lbr, out
 
-        def _row_id(ch, br) -> tuple:
-            try:
-                rid = tuple(ch.GetRuntimeId() or ())
-                if rid:
-                    return rid
-            except Exception:
-                pass
-            return (ch.ClassName or "", (ch.Name or "")[:40], int(br.bottom - br.top))
+        caption_anchor = ""
+        if bundle_text:
+            first_line = bundle_text.splitlines()[0].strip()
+            caption_anchor = first_line[:14] if len(first_line) >= 6 else bundle_text[:14]
 
-        selected_rids: set[tuple] = set()
-        lbr, vis = _visible_chat_rows()
-        if vis:
-            # Bottom-most row is already checked upon entering 多选
-            selected_rids.add(_row_id(vis[0][1], vis[0][2]))
-
+        # Bottom-most row is auto-checked upon entering 多选
+        checked_total = 1
+        reached_caption = False
         stagnant = 0
-        for _step in range(25):
-            if len(selected_rids) >= expected_msgs:
+
+        for _step in range(36):
+            if checked_total >= expected_msgs or reached_caption:
                 break
             lbr, vis = _visible_chat_rows()
             if lbr is None:
                 break
             added_this_pass = 0
-            for _bot, ch, br in vis:
-                rid = _row_id(ch, br)
-                if rid in selected_rids:
+            for _vb, ch, br, vis_top, vis_bot in vis:
+                if _row_is_checked_green(br.left, vis_top, vis_bot):
+                    # Even if already checked, check whether it's our caption row
+                    if caption_anchor and caption_anchor in (ch.Name or ""):
+                        reached_caption = True
                     continue
-                # Click row's left checkbox area in multi-select mode
-                click_x = int(br.left + 22)
-                click_y = int((br.top + br.bottom) // 2)
+                click_x = int(br.left + 24)
+                click_y = int((vis_top + vis_bot) // 2)
                 uia._click_at(click_x, click_y)
-                time.sleep(0.16)
-                selected_rids.add(rid)
-                added_this_pass += 1
-                if len(selected_rids) >= expected_msgs:
-                    break
-            if len(selected_rids) >= expected_msgs:
+                time.sleep(0.22)
+                if not _row_is_checked_green(br.left, vis_top, vis_bot):
+                    # Fallback click slightly lower/higher inside the visible strip
+                    alt_y = min(vis_bot - 10, vis_top + 26)
+                    if abs(alt_y - click_y) >= 8:
+                        uia._click_at(click_x, alt_y)
+                        time.sleep(0.22)
+                if _row_is_checked_green(br.left, vis_top, vis_bot):
+                    checked_total += 1
+                    added_this_pass += 1
+                    if caption_anchor and caption_anchor in (ch.Name or ""):
+                        reached_caption = True
+                        break
+                    if checked_total >= expected_msgs:
+                        break
+            if checked_total >= expected_msgs or reached_caption:
                 break
             if added_this_pass == 0:
                 stagnant += 1
-                if stagnant >= 3:
+                if stagnant >= 4:
                     break
             else:
                 stagnant = 0
-            # Scroll up smoothly to reveal earlier images/caption of this bundle
+            # Scroll UP toward earlier messages using real Windows wheel units (+120 per notch)
             cx = int((lbr.left + lbr.right) // 2)
             cy = int((lbr.top + lbr.bottom) // 2)
             uia._set_cursor(cx, cy)
-            time.sleep(0.1)
-            try:
-                gui.wx_wheel(4)
-            except Exception:
-                ctypes.windll.user32.mouse_event(0x0800, 0, 0, 480, 0)
-            time.sleep(0.45)
+            time.sleep(0.08)
+            for _ in range(2):
+                try:
+                    uia._mouse_wheel(120)
+                except Exception:
+                    ctypes.windll.user32.mouse_event(0x0800, 0, 0, 120, 0)
+                time.sleep(0.18)
+            time.sleep(0.30)
 
-        if len(selected_rids) < 2:
-            return {"status": "error", "message": f"multiselect_too_few:{len(selected_rids)}"}
+        if checked_total < 2:
+            return {"status": "error", "message": f"multiselect_too_few:{checked_total}"}
 
         # 5. Click 合并转发 in MultiSelectToolBar
         merge_btn = uia_driver._find_by(
@@ -552,7 +579,7 @@ def merge_forward_via_staging(
 
         return {
             "status": "success",
-            "message": f"merge_forwarded:{len(selected_rids)}_msgs_to_{picked_target}",
+            "message": f"merge_forwarded:{checked_total}_msgs_to_{picked_target}",
         }
     except Exception as exc:
         return {"status": "error", "message": f"merge_forward_exc:{exc!r}"}
@@ -907,8 +934,169 @@ def _xml_text(elem: ET.Element | None, path: str) -> str:
     return html.unescape(node.text).strip()
 
 
-def parse_appmsg_xml(xml_text: str) -> str:
-    """Parse WeChat appmsg XML (share cards like Xiaohongshu/Bilibili, quote replies, chat logs)."""
+def _decompress_db_content(raw) -> str:
+    """Decode WeChatDB message content (plain str or zstd-compressed bytes)."""
+    if isinstance(raw, bytes):
+        if raw.startswith(b"\x28\xb5\x2f\xfd"):
+            try:
+                import zstandard as _zstd
+
+                raw = _zstd.ZstdDecompressor().decompress(raw)
+            except Exception:
+                return ""
+        return raw.decode("utf-8", errors="replace")
+    return str(raw or "")
+
+
+def _resolve_full_record_xml(db: WeChatDB, conv_id: str, local_id: int, raw_xml: str, wait_s: float = 5.0) -> str:
+    """For oversized forwarded chat logs (type=40 stub), poll WeChatDB until the full recorditem XML lands."""
+    if not raw_xml or not local_id:
+        return raw_xml
+    if "<recorditem" in raw_xml:
+        return raw_xml
+    if "<type>40</type>" not in raw_xml and "<realinnertype>19</realinnertype>" not in raw_xml:
+        return raw_xml
+    deadline = time.time() + max(0.5, float(wait_s))
+    while time.time() < deadline:
+        try:
+            row = db.get_message_row(conv_id, local_id)
+            if row and row.get("content"):
+                dec = _decompress_db_content(row.get("content"))
+                _, stripped = split_group_content(dec)
+                if "<recorditem" in stripped:
+                    return stripped
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return raw_xml
+
+
+def _lookup_full_record_by_svrid(db: WeChatDB, conv_id: str, svrid: str) -> str:
+    """Locate an earlier forwarded chat log in WeChatDB by server_id and return its full decompressed XML."""
+    sv = (svrid or "").strip()
+    if not sv or sv == "0":
+        return ""
+    try:
+        recent = db.get_messages(conv_id, limit=80)
+        for m in recent:
+            sid = str(m.get("server_id") or "").strip()
+            lid = int(m.get("local_id") or 0)
+            if sid == sv and lid > 0:
+                row = db.get_message_row(conv_id, lid)
+                if row and row.get("content"):
+                    dec = _decompress_db_content(row.get("content"))
+                    _, stripped = split_group_content(dec)
+                    if "<recorditem" in stripped:
+                        return stripped
+            elif not sid and lid > 0 and str(m.get("type") or "") == "\u6587\u4ef6/\u94fe\u63a5/\u5361\u7247":
+                row = db.get_message_row(conv_id, lid)
+                if row and str(row.get("server_id") or "").strip() == sv and row.get("content"):
+                    dec = _decompress_db_content(row.get("content"))
+                    _, stripped = split_group_content(dec)
+                    if "<recorditem" in stripped:
+                        return stripped
+    except Exception:
+        pass
+    return ""
+
+
+def _walk_recordinfo_adapter(root: ET.Element, lines: list[str], budget: list[int], depth: int = 0) -> None:
+    if depth > 4 or budget[0] <= 0 or budget[1] <= 0:
+        return
+    dl = root.find("datalist")
+    if dl is None:
+        dl = root.find(".//datalist")
+    if dl is None:
+        return
+    indent = "  " * depth
+    for item in dl.findall("dataitem"):
+        if budget[0] <= 0 or budget[1] <= 0:
+            if not lines or "已截断" not in lines[-1]:
+                lines.append(f"{indent}...（转发记录过长，已截断）")
+            return
+        dtype = (item.attrib.get("datatype") or "").strip()
+        who = _xml_text(item, "sourcename") or "群友"
+        when = _xml_text(item, "sourcetime")
+        desc = _xml_text(item, "datadesc")
+        title = _xml_text(item, "datatitle")
+        if dtype == "17":
+            sub_info = item.find("recordxml/recordinfo") or item.find("recordinfo")
+            if sub_info is None:
+                sub_str = _xml_text(item, "recordxml")
+                if sub_str:
+                    raw_sub = html.unescape(sub_str).strip()
+                    st = raw_sub.find("<recordinfo")
+                    if st >= 0:
+                        try:
+                            sub_info = ET.fromstring(raw_sub[st:])
+                        except Exception:
+                            sub_info = None
+            cnt = ""
+            if sub_info is not None:
+                sdl = sub_info.find("datalist")
+                if sdl is not None and sdl.attrib.get("count"):
+                    cnt = f"（共{sdl.attrib.get('count')}条）"
+            prefix = f"{indent}[{when} {who}] " if when else f"{indent}[{who}] "
+            hdr = f"{prefix}[嵌套聊天记录] {title or '聊天记录'}{cnt}".strip()[:300]
+            lines.append(hdr)
+            budget[0] -= 1
+            budget[1] -= len(hdr)
+            if sub_info is not None and depth < 4:
+                before = len(lines)
+                _walk_recordinfo_adapter(sub_info, lines, budget, depth + 1)
+                if len(lines) == before and desc:
+                    fb = f"{indent}  {desc[:300]}"
+                    lines.append(fb)
+                    budget[0] -= 1
+                    budget[1] -= len(fb)
+            elif desc:
+                fb = f"{indent}  {desc[:300]}"
+                lines.append(fb)
+                budget[0] -= 1
+                budget[1] -= len(fb)
+            continue
+        if dtype == "2":
+            body = "[图片]"
+        elif dtype == "4":
+            body = "[视频]"
+        elif dtype == "5":
+            link_url = _xml_text(item, "link") or _xml_text(item, "weburlitem/link")
+            body = f"[链接] {title or desc}".strip()
+            if link_url:
+                body += f" ({link_url[:140]})"
+        elif dtype == "8":
+            body = f"[文件] {title or desc}".strip()
+        else:
+            body = desc or title or ""
+        if not body:
+            continue
+        prefix = f"{indent}[{when} {who}] " if when else f"{indent}[{who}] "
+        line = prefix + body[:280]
+        if budget[1] - len(line) < 0:
+            lines.append(f"{indent}...（转发记录过长，已截断）")
+            budget[1] = 0
+            return
+        lines.append(line)
+        budget[0] -= 1
+        budget[1] -= len(line)
+
+
+def _extract_recorditem_lines_adapter(record_xml: str) -> list[str]:
+    raw = html.unescape(record_xml or "").strip()
+    st = raw.find("<recordinfo")
+    if st < 0:
+        return []
+    try:
+        root = ET.fromstring(raw[st:])
+    except Exception:
+        return []
+    lines: list[str] = []
+    _walk_recordinfo_adapter(root, lines, [80, 6000], depth=0)
+    return lines
+
+
+def parse_appmsg_xml(xml_text: str, *, db: WeChatDB | None = None, conv_id: str = "") -> str:
+    """Parse WeChat appmsg XML (share cards like Xiaohongshu/Bilibili, quote replies, nested chat logs)."""
     raw = (xml_text or "").strip()
     if not raw:
         return ""
@@ -942,20 +1130,37 @@ def parse_appmsg_xml(xml_text: str) -> str:
     # Type 57: Quoted reply (引用回复)
     if app_type == "57":
         refer_name = _xml_text(appmsg, "refermsg/displayname") or _fallback("displayname")
+        refer_svrid = _xml_text(appmsg, "refermsg/svrid") or _fallback("svrid")
         refer_content = _xml_text(appmsg, "refermsg/content") or _fallback("content")
+        # If quoting a forwarded chat log whose refermsg stub lacks <recorditem>, look up original full XML in DB!
+        if (
+            db is not None
+            and conv_id
+            and refer_svrid
+            and ("<type>19</type>" in refer_content or "<type>40</type>" in refer_content)
+            and "<recorditem" not in refer_content
+        ):
+            full_ref = _lookup_full_record_by_svrid(db, conv_id, refer_svrid)
+            if full_ref:
+                refer_content = full_ref
         if "<msg" in refer_content or "<appmsg" in refer_content:
             refer_content = parse_appmsg_xml(refer_content) or "[引用卡片]"
-        refer_short = refer_content[:120]
+        max_ref = 4000 if refer_content.startswith("[转发聊天记录") else 180
+        refer_short = refer_content[:max_ref]
         if title and refer_short:
             who = f"{refer_name}：" if refer_name else ""
             return f"{title}\n[引用 {who}{refer_short}]"
         return title
 
-    # Type 19: Forwarded chat history (合并转发聊天记录)
-    if app_type == "19":
+    # Type 19 (or Type 40 wrapper for 19): Forwarded chat history (合并转发聊天记录，支持递归拆套娃)
+    if app_type == "19" or (app_type == "40" and (_xml_text(appmsg, "realinnertype") or _fallback("realinnertype")) == "19"):
+        recorditem = _xml_text(appmsg, "recorditem") or _fallback("recorditem")
+        rec_lines = _extract_recorditem_lines_adapter(recorditem) if recorditem else []
         parts = [f"[转发聊天记录] {title}" if title else "[转发聊天记录]"]
-        if des:
-            parts.append(des[:500])
+        if rec_lines:
+            parts.append("\n".join(rec_lines))
+        elif des:
+            parts.append(des[:600])
         return "\n".join(parts)
 
     # Share cards (Xiaohongshu, Bilibili, Zhihu, WeChat articles, mini-programs, etc.)
@@ -1255,7 +1460,27 @@ def main() -> None:
                     elif msg_type == "\u8bed\u97f3":
                         clean_text = "[\u8bed\u97f3]"
                     elif msg_type != "\u6587\u672c":
-                        clean_text = parse_appmsg_xml(stripped_raw or raw_content)
+                        local_id = int(msg.get("local_id") or 0)
+                        if not server_msg_id and local_id > 0:
+                            try:
+                                r_meta = db.get_message_row(conv_id, local_id)
+                                if r_meta and r_meta.get("server_id"):
+                                    sid_cand = str(r_meta.get("server_id") or "").strip()
+                                    if sid_cand and sid_cand != "0":
+                                        server_msg_id = sid_cand
+                            except Exception:
+                                pass
+                        expanded_raw = _resolve_full_record_xml(
+                            db, conv_id, local_id, stripped_raw or raw_content, wait_s=5.0
+                        )
+                        if expanded_raw and expanded_raw != stripped_raw:
+                            stripped_raw = expanded_raw
+                        clean_text = parse_appmsg_xml(stripped_raw or raw_content, db=db, conv_id=conv_id)
+                        # If quoting a nested forward record that we expanded via DB, drop stub rawPayload so server keeps clean_text
+                        if "[嵌套聊天记录]" in clean_text or (
+                            "[转发聊天记录]" in clean_text and "<type>57</type>" in (stripped_raw or "")
+                        ):
+                            stripped_raw = ""
                         if not clean_text and not stripped_raw:
                             continue
                     if not clean_text and not stripped_raw:
@@ -1297,7 +1522,7 @@ def main() -> None:
                         "sourceTime": source_time,
                         "ingestMode": "live",
                         "rawMsgType": msg_type,
-                        "rawPayload": stripped_raw[:48000],
+                        "rawPayload": stripped_raw[:120000],
                         "accountId": self_username,
                     }
                     if media_kind:
@@ -1369,10 +1594,17 @@ def main() -> None:
                         flush=True,
                     )
                 else:
-                    text = parse_appmsg_xml(raw_dm)
-                    if not text and not raw_dm:
+                    local_id = int(msg.get("local_id") or 0)
+                    expanded_dm = _resolve_full_record_xml(db, TARGET, local_id, raw_dm, wait_s=5.0)
+                    text = parse_appmsg_xml(expanded_dm, db=db, conv_id=TARGET)
+                    if not text and not expanded_dm:
                         continue
-                    payload = {**dm_base, "text": text or f"[{msg_type}]"}
+                    dm_raw_payload = expanded_dm[:120000]
+                    if "[嵌套聊天记录]" in text or (
+                        "[转发聊天记录]" in text and "<type>57</type>" in expanded_dm
+                    ):
+                        dm_raw_payload = ""
+                    payload = {**dm_base, "rawPayload": dm_raw_payload, "text": text or f"[{msg_type}]"}
                     result = retry_json("POST", "/wechat/agent/events", payload, timeout=12, attempts=5)
                     print(
                         "[inbound:card]",

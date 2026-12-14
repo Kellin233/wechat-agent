@@ -25,9 +25,11 @@ from typing import Any, Sequence
 
 TZ_CN = timezone(timedelta(hours=8))
 PARSER_VERSION: int = 1
-MAX_RAW_PAYLOAD_CHARS: int = 48_000
-MAX_FORWARD_ITEMS: int = 25
-MAX_FORWARD_CHARS: int = 2_400
+MAX_RAW_PAYLOAD_CHARS: int = 120_000
+MAX_FORWARD_ITEMS: int = 80
+MAX_FORWARD_CHARS: int = 6_000
+MAX_FORWARD_DEPTH: int = 4
+MAX_QUOTE_FORWARD_CHARS: int = 4_000
 
 
 @dataclass(frozen=True)
@@ -71,8 +73,105 @@ def _fmt_size(size_str: str) -> str:
     return f"{n} B"
 
 
+def _walk_recordinfo_elem(
+    root: ET.Element,
+    *,
+    lines: list[str],
+    budget: list[int],
+    depth: int = 0,
+) -> None:
+    """Recursively walk `<recordinfo>` / `<datalist>` including nested `datatype=17` `<recordxml>`."""
+    if depth > MAX_FORWARD_DEPTH or budget[0] <= 0 or budget[1] <= 0:
+        return
+    datalist = root.find("datalist")
+    if datalist is None:
+        datalist = root.find(".//datalist")
+    if datalist is None:
+        return
+
+    indent = "  " * depth
+    for item in datalist.findall("dataitem"):
+        if budget[0] <= 0 or budget[1] <= 0:
+            if not lines or "已截断" not in lines[-1]:
+                lines.append(f"{indent}...（转发记录过长，已截断）")
+            return
+        dtype = (item.attrib.get("datatype") or "").strip()
+        who = _xml_text(item, "sourcename") or "群友"
+        when = _xml_text(item, "sourcetime")
+        desc = _xml_text(item, "datadesc")
+        title = _xml_text(item, "datatitle")
+        link_url = _xml_text(item, "link") or _xml_text(item, "weburlitem/link")
+
+        if dtype == "17":
+            # Nested forwarded chat record (套娃聊天记录)
+            sub_info = item.find("recordxml/recordinfo")
+            if sub_info is None:
+                sub_info = item.find("recordinfo")
+            sub_xml_str = _xml_text(item, "recordxml") if sub_info is None else ""
+            if sub_info is None and sub_xml_str:
+                raw_sub = html.unescape(sub_xml_str).strip()
+                st = raw_sub.find("<recordinfo")
+                if st >= 0:
+                    try:
+                        sub_info = ET.fromstring(raw_sub[st:])
+                    except Exception:
+                        sub_info = None
+
+            sub_count = ""
+            if sub_info is not None:
+                dl = sub_info.find("datalist")
+                if dl is not None and dl.attrib.get("count"):
+                    sub_count = f"（共{dl.attrib.get('count')}条）"
+
+            prefix = f"{indent}[{when} {who}] " if when else f"{indent}[{who}] "
+            hdr = f"{prefix}[嵌套聊天记录] {title or '聊天记录'}{sub_count}".strip()
+            lines.append(hdr[:300])
+            budget[0] -= 1
+            budget[1] -= len(hdr[:300])
+
+            if sub_info is not None and depth < MAX_FORWARD_DEPTH:
+                before_len = len(lines)
+                _walk_recordinfo_elem(sub_info, lines=lines, budget=budget, depth=depth + 1)
+                if len(lines) == before_len and desc:
+                    fallback_line = f"{indent}  {desc[:300]}"
+                    lines.append(fallback_line)
+                    budget[0] -= 1
+                    budget[1] -= len(fallback_line)
+            elif desc:
+                fallback_line = f"{indent}  {desc[:300]}"
+                lines.append(fallback_line)
+                budget[0] -= 1
+                budget[1] -= len(fallback_line)
+            continue
+
+        if dtype == "2":
+            body = "[图片]"
+        elif dtype == "4":
+            body = "[视频]"
+        elif dtype == "5":
+            body = f"[链接] {title or desc}".strip()
+            if link_url:
+                body += f" ({link_url[:140]})"
+        elif dtype == "8":
+            body = f"[文件] {title or desc}".strip()
+        else:
+            body = desc or title or ""
+
+        if not body:
+            continue
+        prefix = f"{indent}[{when} {who}] " if when else f"{indent}[{who}] "
+        line = prefix + body[:280]
+        if budget[1] - len(line) < 0:
+            lines.append(f"{indent}...（转发记录过长，已截断）")
+            budget[1] = 0
+            return
+        lines.append(line)
+        budget[0] -= 1
+        budget[1] -= len(line)
+
+
 def _parse_recorditem_xml(record_xml: str) -> list[str]:
-    """Parse nested `recorditem` XML inside a type=19 forwarded chat log (bounded & safe)."""
+    """Parse nested `recorditem` XML inside a type=19 forwarded chat log (recursive, bounded & safe)."""
     raw = html.unescape(record_xml or "").strip()
     start = raw.find("<recordinfo")
     if start < 0:
@@ -83,32 +182,9 @@ def _parse_recorditem_xml(record_xml: str) -> list[str]:
         return []
 
     lines: list[str] = []
-    total_chars = 0
-    for item in root.findall(".//datalist/dataitem")[:MAX_FORWARD_ITEMS]:
-        dtype = (item.attrib.get("datatype") or "").strip()
-        who = _xml_text(item, "sourcename") or "群友"
-        when = _xml_text(item, "sourcetime")
-        desc = _xml_text(item, "datadesc")
-        title = _xml_text(item, "datatitle")
-        if dtype == "2":
-            body = "[图片]"
-        elif dtype == "4":
-            body = "[视频]"
-        elif dtype == "8":
-            body = f"[文件] {title or desc}".strip()
-        elif dtype == "17":
-            body = f"[嵌套转发] {title or desc}".strip()
-        else:
-            body = desc or title or ""
-        if not body:
-            continue
-        prefix = f"[{when} {who}] " if when else f"[{who}] "
-        line = prefix + body[:240]
-        if total_chars + len(line) > MAX_FORWARD_CHARS:
-            lines.append("...（转发记录过长，已截断）")
-            break
-        lines.append(line)
-        total_chars += len(line)
+    # budget = [remaining_items, remaining_chars]
+    budget = [MAX_FORWARD_ITEMS, MAX_FORWARD_CHARS]
+    _walk_recordinfo_elem(root, lines=lines, budget=budget, depth=0)
     return lines
 
 
@@ -158,7 +234,8 @@ def parse_wechat_appmsg_xml(raw_xml: str, *, _depth: int = 0) -> ParsedInbound |
         else:
             refer_clean = refer_raw
 
-        refer_short = refer_clean[:300]
+        max_ref_len = MAX_QUOTE_FORWARD_CHARS if refer_clean.startswith("[转发聊天记录") else 300
+        refer_short = refer_clean[:max_ref_len]
         who = f"{refer_name}：" if refer_name else ""
         fallback = f"{who}{refer_short}".strip() if refer_short else ""
         return ParsedInbound(
@@ -169,8 +246,8 @@ def parse_wechat_appmsg_xml(raw_xml: str, *, _depth: int = 0) -> ParsedInbound |
             refer_sender_name=refer_name,
         )
 
-    # Type 19: Forwarded chat history (合并转发聊天记录)
-    if app_type == "19":
+    # Type 19 (or Type 40 oversized wrapper for 19): Forwarded chat history (合并转发聊天记录)
+    if app_type == "19" or (app_type == "40" and (_xml_text(appmsg, "realinnertype") or _tag_fallback(fragment, "realinnertype")) == "19"):
         recorditem = _xml_text(appmsg, "recorditem") or _tag_fallback(fragment, "recorditem")
         items = _parse_recorditem_xml(recorditem) if recorditem else []
         header = f"[转发聊天记录（随本消息收到的外部内容）] {title}".strip()
@@ -291,7 +368,8 @@ def resolve_reference_in_scope(
         if content and content not in ("[图片]", "[用户发送了一张图片]"):
             summary += f" {content[:200]}"
     else:
-        summary = f"{who}：{content[:300]}"
+        max_len = MAX_QUOTE_FORWARD_CHARS if str(row["msg_type"] or "") == "forward" else 300
+        summary = f"{who}：{content[:max_len]}"
     return str(row["event_id"]), summary, media_id, media_path, media_mime
 
 
