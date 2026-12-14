@@ -186,25 +186,29 @@ if check_health 15; then
   echo "${NEW_SHA}" > "${DEPLOYED_SHA_FILE}"
   rm -f "${FAILED_SHA_FILE}"
 
-  # Build clean, phone-friendly Chinese release note (UTF-8 safe)
-  if [[ -n "${PREV_SHA}" ]] && git -C "${STAGING_DIR}" cat-file -e "${PREV_SHA}^{commit}" 2>/dev/null; then
-    COMMIT_LIST="$(git -C "${STAGING_DIR}" log --no-merges --pretty=format:'• %s' "${PREV_SHA}..${NEW_SHA}" | head -n 4)"
-    CHANGED_FILES="$(git -C "${STAGING_DIR}" diff --name-only "${PREV_SHA}..${NEW_SHA}" | head -n 6 | paste -sd ',' - | sed 's/,/、/g')"
-    SHORTSTAT="$(git -C "${STAGING_DIR}" diff --shortstat "${PREV_SHA}..${NEW_SHA}" | sed 's/^ *//')"
-  else
-    COMMIT_LIST="• ${COMMIT_SUBJECT}"
-    CHANGED_FILES="$(git -C "${STAGING_DIR}" show --name-only --format='' "${NEW_SHA}" | head -n 6 | paste -sd ',' - | sed 's/,/、/g')"
-    SHORTSTAT=""
-  fi
-
-  MSG="✅ Bot 已自动更新上线（${SHORT_NEW}）
-【做了什么修改】
-${COMMIT_LIST}
-【影响范围】${CHANGED_FILES:-无文件变更}${SHORTSTAT:+（${SHORTSTAT}）}
-【线上状态】测试全过（${TEST_SUMMARY}），服务正常在线。"
+  # Build plain-Chinese, phone-friendly release note via LLM (with clean fallback)
+  ADAPTER_FLAG=()
   if [[ -n "${ADAPTER_CHANGED}" ]]; then
-    MSG="${MSG}
-⚠️ 提醒：本次包含 Windows 端适配改动，需同步虚拟机。"
+    ADAPTER_FLAG=(--adapter-changed)
+  fi
+  MSG=""
+  if [[ -f "${STAGING_DIR}/scripts/summarize_deploy.py" ]]; then
+    MSG="$("${VENV_PY}" "${STAGING_DIR}/scripts/summarize_deploy.py" \
+      --repo "${STAGING_DIR}" \
+      --prev "${PREV_SHA}" \
+      --new "${NEW_SHA}" \
+      --env-file "${APP_DIR}/.env" \
+      --test-summary "${TEST_SUMMARY}" \
+      "${ADAPTER_FLAG[@]}" 2>/dev/null || true)"
+  fi
+  if [[ -z "${MSG}" ]]; then
+    MSG="✅ Bot 已自动更新上线（${SHORT_NEW}）
+• 本次更新：${COMMIT_SUBJECT}
+• 运行状态：测试全过（${TEST_SUMMARY}），服务正常在线。"
+    if [[ -n "${ADAPTER_CHANGED}" ]]; then
+      MSG="${MSG}
+⚠️ 提醒：本次包含 Windows 端适配改动，需同步虚拟机后生效。"
+    fi
   fi
   notify_admin "${MSG}"
   echo "[deploy] Deployed ${SHORT_NEW} successfully."

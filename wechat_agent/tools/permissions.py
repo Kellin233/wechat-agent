@@ -396,12 +396,81 @@ def _h_submit_feature_upgrade(ctx: ToolContext, args: dict[str, Any]) -> ToolRes
     )
 
 
+_DRAFT_STATUS_ZH: dict[str, str] = {
+    "pending_review": "待审核",
+    "needs_human": "需人工拍板",
+    "issue_created": "已建单",
+    "pr_opened": "已提PR",
+    "merged": "已合并",
+    "rejected": "已驳回",
+}
+
+_DRAFT_CLASS_ZH: dict[str, str] = {
+    "L1_PROMPT": "话术优化",
+    "L2_BUG": "缺陷修复",
+    "L3_FEATURE": "新能力/扩展",
+}
+
+
+def _scrub_line(text: str, runtime_names: Any, limit: int) -> str:
+    cleaned = scrub_sensitive_text(str(text or ""), runtime_names=runtime_names)
+    cleaned = " ".join(cleaned.split()).strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 1)] + "…"
+
+
+def _format_draft_brief(idx: int, draft: Any, runtime_names: Any) -> list[str]:
+    st_zh = _DRAFT_STATUS_ZH.get(str(draft.status or ""), str(draft.status or ""))
+    cls_zh = _DRAFT_CLASS_ZH.get(str(draft.classification or ""), str(draft.classification or ""))
+    title = _scrub_line(draft.title, runtime_names, 64)
+    summary = _scrub_line(draft.summary, runtime_names, 110)
+    advice_src = str(draft.expected_behavior or "").strip() or str(draft.root_cause_hypothesis or "").strip()
+    advice = _scrub_line(advice_src, runtime_names, 100)
+    out = [f"{idx}. 【{st_zh} · {cls_zh}】{title}（{draft.draft_id}）"]
+    if summary:
+        out.append(f"   • 问题：{summary}")
+    if advice:
+        out.append(f"   • 方向：{advice}")
+    return out
+
+
+def _format_draft_detail(draft: Any, runtime_names: Any) -> str:
+    st_zh = _DRAFT_STATUS_ZH.get(str(draft.status or ""), str(draft.status or ""))
+    cls_zh = _DRAFT_CLASS_ZH.get(str(draft.classification or ""), str(draft.classification or ""))
+    lines = [
+        f"📋 草稿详情：{draft.draft_id}",
+        f"- 标题：{_scrub_line(draft.title, runtime_names, 100)}",
+        f"- 状态：{st_zh} | 分类：{cls_zh} | 命中次数：{int(draft.signal_count or 1)}",
+    ]
+    if draft.summary:
+        lines.append(f"- 体验问题：{_scrub_line(draft.summary, runtime_names, 260)}")
+    if draft.root_cause_hypothesis:
+        lines.append(f"- 原因排查：{_scrub_line(draft.root_cause_hypothesis, runtime_names, 260)}")
+    if draft.expected_behavior:
+        lines.append(f"- 预期改进：{_scrub_line(draft.expected_behavior, runtime_names, 220)}")
+    if draft.repro_steps:
+        lines.append(f"- 复现路径：{_scrub_line(draft.repro_steps, runtime_names, 220)}")
+    return "\n".join(lines)
+
+
 def _h_evolution_checkup(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
-    """Run the canonical runtime diagnosis path once (same as scheduler/HTTP)."""
+    """Run the canonical runtime diagnosis path once (same as scheduler/HTTP), or inspect a draft by ID."""
     runtime = _require_runtime(ctx)
     if runtime is None:
         msg = "自进化控制面当前不可用。"
         return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="runtime_unavailable")
+
+    runtime_names = collect_known_runtime_names(ctx.db)
+    raw_arg = str(ctx.raw_args or "").strip()
+    if raw_arg.startswith("draft-"):
+        draft = runtime.evolution_store.get_draft(raw_arg)
+        if draft is None:
+            msg = f"未找到草稿：{raw_arg}"
+            return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="draft_not_found")
+        msg = _format_draft_detail(draft, runtime_names)
+        return ToolResult(ok=True, data={"draftId": draft.draft_id}, display_text=msg, llm_summary=msg)
+
     try:
         # Match the scheduled diagnosis entrypoint (`_run_scheduled_diagnosis`).
         res = runtime.run_evolution_diagnosis(limit=25)
@@ -424,6 +493,35 @@ def _h_evolution_checkup(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
         f"- 新建草稿：{created} 条 | 合并：{updated} 条",
         "- 草稿编号：" + ("、".join(draft_ids) if draft_ids else "无"),
     ]
+
+    shown_drafts: list[Any] = []
+    for did in draft_ids:
+        d = runtime.evolution_store.get_draft(did)
+        if d is not None:
+            shown_drafts.append(d)
+
+    if shown_drafts:
+        lines.append("")
+        lines.append("📌 本次发现的问题与建议：")
+        for idx, d in enumerate(shown_drafts, 1):
+            lines.extend(_format_draft_brief(idx, d, runtime_names))
+    else:
+        open_drafts = (
+            list(runtime.evolution_store.list_drafts(status="pending_review", limit=3))
+            + list(runtime.evolution_store.list_drafts(status="needs_human", limit=3))
+        )
+        open_drafts.sort(key=lambda x: float(x.updated_at or 0.0), reverse=True)
+        open_drafts = open_drafts[:3]
+        if open_drafts:
+            lines.append("")
+            lines.append("📌 当前未处理的最新草稿（前 3 条）：")
+            for idx, d in enumerate(open_drafts, 1):
+                lines.extend(_format_draft_brief(idx, d, runtime_names))
+
+    if shown_drafts or draft_ids:
+        lines.append("")
+        lines.append("💡 回复「/体检 <草稿编号>」可查看单条完整排查与复现步骤。")
+
     msg = "\n".join(lines)
     return ToolResult(
         ok=True,
@@ -439,14 +537,26 @@ def _h_evolution_checkup(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
 
 
 def _h_evolution_status_report(ctx: ToolContext, _args: dict[str, Any]) -> ToolResult:
-    """Report unreviewed signals, per-status draft counts, top-5 pending, and breaker state."""
+    """Report unreviewed signals, per-status draft counts, top-5 open drafts, and breaker state."""
     runtime = _require_runtime(ctx)
     if runtime is None:
         msg = "自进化控制面当前不可用。"
         return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="runtime_unavailable")
+
+    runtime_names = collect_known_runtime_names(ctx.db)
+    raw_arg = str(ctx.raw_args or "").strip()
+    if raw_arg.startswith("draft-"):
+        draft = runtime.evolution_store.get_draft(raw_arg)
+        if draft is None:
+            msg = f"未找到草稿：{raw_arg}"
+            return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="draft_not_found")
+        msg = _format_draft_detail(draft, runtime_names)
+        return ToolResult(ok=True, data={"draftId": draft.draft_id}, display_text=msg, llm_summary=msg)
+
     try:
         status = runtime.evolution_status()
         pending = runtime.evolution_store.list_drafts(status="pending_review", limit=5)
+        needs_human = runtime.evolution_store.list_drafts(status="needs_human", limit=3)
     except Exception as exc:  # noqa: BLE001 - command must never crash the turn
         msg = f"⚠️ 读取进化状态失败：{type(exc).__name__}"
         return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="status_failed")
@@ -457,7 +567,6 @@ def _h_evolution_status_report(ctx: ToolContext, _args: dict[str, Any]) -> ToolR
     }
     breaker = status.get("circuitBreaker") or {}
     paused = bool(breaker.get("paused"))
-    runtime_names = collect_known_runtime_names(ctx.db)
     reason = scrub_sensitive_text(
         str(breaker.get("reason") or ""), runtime_names=runtime_names
     ).strip()
@@ -471,16 +580,24 @@ def _h_evolution_status_report(ctx: ToolContext, _args: dict[str, Any]) -> ToolR
     if pending:
         lines.append("- 待审前 5 条：")
         for draft in pending:
-            title = scrub_sensitive_text(
-                draft.title, runtime_names=runtime_names
-            )[:60]
+            title = _scrub_line(draft.title, runtime_names, 60)
+            brief = _scrub_line(draft.summary, runtime_names, 70)
             lines.append(f"  • {draft.draft_id}：{title}")
+            if brief:
+                lines.append(f"    {brief}")
     else:
         lines.append("- 待审前 5 条：无")
+    if needs_human:
+        lines.append("- 需人工拍板（最近 3 条）：")
+        for draft in needs_human:
+            title = _scrub_line(draft.title, runtime_names, 60)
+            lines.append(f"  • {draft.draft_id}：{title}")
     if paused:
         lines.append(f"- 熔断开关：已暂停（{reason or '手动暂停'}）")
     else:
         lines.append("- 熔断开关：正常")
+    if pending or needs_human:
+        lines.append("💡 回复「/进化状态 <草稿编号>」查看单条完整内容。")
 
     msg = "\n".join(lines)
     return ToolResult(

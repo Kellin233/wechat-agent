@@ -318,10 +318,19 @@ def test_checkup_calls_runtime_diagnosis_once_with_no_tools(tmp_path: Path) -> N
         assert "处理信号：1" in out.reply_text
         assert "新建草稿：1" in out.reply_text
         assert "draft-" in out.reply_text
+        # Human-readable Chinese title and problem summary must appear directly in /体检 reply
+        assert "体检命中的缺陷" in out.reply_text
+        assert "离线诊断发现的问题" in out.reply_text
         assert len(planner.calls) == 1
         assert planner.calls[0]["tools"] == ()
         assert prov.calls == []
-        assert len(rt.evolution_store.list_drafts()) == 1
+        drafts = rt.evolution_store.list_drafts()
+        assert len(drafts) == 1
+        # Inspecting full detail by draft ID works via /体检 <draft_id>
+        detail = _dm(rt, "checkup-detail", ADMIN, f"/体检 {drafts[0].draft_id}")
+        assert "草稿详情" in detail.reply_text
+        assert "体检命中的缺陷" in detail.reply_text
+        assert "离线诊断发现的问题" in detail.reply_text
     finally:
         rt.db.close()
 

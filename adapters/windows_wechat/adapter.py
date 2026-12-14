@@ -424,15 +424,18 @@ def merge_forward_via_staging(
 
         # 4. Check the latest `expected_msgs` message rows using visual green-checkbox detection
         #    and proper Windows wheel units (+120 = 1 notch up toward history).
+        #    Crucial WeChat 4.2 layout invariant: every row's multi-select checkbox sits near its
+        #    TOP-LEFT (`br.top + 12..48`). Never click/check a tall bubble whose top is still
+        #    clipped above `lbr.top` — scroll up first until its checkbox enters the viewport!
         from PIL import ImageGrab as _IG
 
-        def _row_is_checked_green(left_x: int, vis_top: int, vis_bot: int) -> bool:
-            """Detect WeChat's green multi-select checkmark circle in the left margin of a row."""
+        def _row_is_checked_green(left_x: int, cb_top: int, cb_bot: int) -> bool:
+            """Detect WeChat's green multi-select checkmark circle in the row's top-left checkbox strip."""
             try:
                 x1 = max(0, int(left_x) + 4)
-                x2 = max(x1 + 8, int(left_x) + 46)
-                y1 = max(0, int(vis_top))
-                y2 = max(y1 + 8, int(vis_bot))
+                x2 = max(x1 + 8, int(left_x) + 48)
+                y1 = max(0, int(cb_top))
+                y2 = max(y1 + 8, int(cb_bot))
                 shot = _IG.grab(bbox=(x1, y1, x2, y2)).convert("RGB")
                 green_px = 0
                 for r, g, b in shot.getdata():
@@ -447,9 +450,10 @@ def merge_forward_via_staging(
         def _visible_chat_rows():
             lst = uia._message_list(win)
             if lst is None:
-                return None, []
+                return None, [], False
             lbr = lst.BoundingRectangle
             out = []
+            has_clipped_top = False
             for ch in lst.GetChildren():
                 try:
                     cn = (ch.ClassName or "").strip()
@@ -458,15 +462,23 @@ def merge_forward_via_staging(
                     if cn in ("mmui::ChatItemView", "mmui::ChatSystemInfoItemView"):
                         continue
                     br = ch.BoundingRectangle
-                    vis_top = max(int(br.top), int(lbr.top) + 6)
-                    vis_bot = min(int(br.bottom), int(lbr.bottom) - 6)
-                    if vis_bot - vis_top < 32:
+                    if br.bottom - br.top < 32:
                         continue
-                    out.append((vis_bot, ch, br, vis_top, vis_bot))
+                    # If row top is above the visible message list, its top-left checkbox is off-screen;
+                    # skip it for now and let the loop scroll up until its top enters the viewport.
+                    if int(br.top) < int(lbr.top) - 6:
+                        if int(br.bottom) > int(lbr.top) + 20:
+                            has_clipped_top = True
+                        continue
+                    if int(br.top) + 34 > int(lbr.bottom):
+                        continue
+                    cb_top = max(int(lbr.top) + 2, int(br.top) + 2)
+                    cb_bot = min(int(lbr.bottom) - 2, int(br.top) + 68)
+                    out.append((int(br.top), ch, br, cb_top, cb_bot))
                 except Exception:
                     continue
             out.sort(key=lambda t: t[0], reverse=True)
-            return lbr, out
+            return lbr, out, has_clipped_top
 
         caption_anchor = ""
         if bundle_text:
@@ -475,45 +487,47 @@ def merge_forward_via_staging(
 
         # Bottom-most row is auto-checked upon entering 多选
         checked_total = 1
-        reached_caption = False
+        reached_caption = not bool(caption_anchor)
         stagnant = 0
 
-        for _step in range(36):
-            if checked_total >= expected_msgs or reached_caption:
+        for _step in range(48):
+            if checked_total >= expected_msgs and reached_caption:
                 break
-            lbr, vis = _visible_chat_rows()
+            lbr, vis, has_clipped_top = _visible_chat_rows()
             if lbr is None:
                 break
             added_this_pass = 0
-            for _vb, ch, br, vis_top, vis_bot in vis:
-                if _row_is_checked_green(br.left, vis_top, vis_bot):
-                    # Even if already checked, check whether it's our caption row
-                    if caption_anchor and caption_anchor in (ch.Name or ""):
+            for _top_y, ch, br, cb_top, cb_bot in vis:
+                is_caption_row = bool(caption_anchor and caption_anchor in (ch.Name or ""))
+                if _row_is_checked_green(br.left, cb_top, cb_bot):
+                    if is_caption_row:
                         reached_caption = True
                     continue
-                click_x = int(br.left + 24)
-                click_y = int((vis_top + vis_bot) // 2)
+                # Stop checking older unrelated rows if we already reached the caption
+                if reached_caption and checked_total >= expected_msgs:
+                    break
+                click_x = int(br.left + 22)
+                click_y = min(int(lbr.bottom) - 12, max(int(lbr.top) + 12, int(br.top) + 26))
                 uia._click_at(click_x, click_y)
-                time.sleep(0.22)
-                if not _row_is_checked_green(br.left, vis_top, vis_bot):
-                    # Fallback click slightly lower/higher inside the visible strip
-                    alt_y = min(vis_bot - 10, vis_top + 26)
+                time.sleep(0.24)
+                if not _row_is_checked_green(br.left, cb_top, cb_bot):
+                    alt_y = min(cb_bot - 8, int(br.top) + 42)
                     if abs(alt_y - click_y) >= 8:
                         uia._click_at(click_x, alt_y)
-                        time.sleep(0.22)
-                if _row_is_checked_green(br.left, vis_top, vis_bot):
+                        time.sleep(0.24)
+                if _row_is_checked_green(br.left, cb_top, cb_bot):
                     checked_total += 1
                     added_this_pass += 1
-                    if caption_anchor and caption_anchor in (ch.Name or ""):
+                    if is_caption_row:
                         reached_caption = True
                         break
-                    if checked_total >= expected_msgs:
+                    if checked_total >= expected_msgs and reached_caption:
                         break
-            if checked_total >= expected_msgs or reached_caption:
+            if checked_total >= expected_msgs and reached_caption:
                 break
-            if added_this_pass == 0:
+            if added_this_pass == 0 and not has_clipped_top:
                 stagnant += 1
-                if stagnant >= 4:
+                if stagnant >= 5:
                     break
             else:
                 stagnant = 0
@@ -522,16 +536,19 @@ def merge_forward_via_staging(
             cy = int((lbr.top + lbr.bottom) // 2)
             uia._set_cursor(cx, cy)
             time.sleep(0.08)
-            for _ in range(2):
+            notches = 3 if has_clipped_top else 2
+            for _ in range(notches):
                 try:
                     uia._mouse_wheel(120)
                 except Exception:
                     ctypes.windll.user32.mouse_event(0x0800, 0, 0, 120, 0)
-                time.sleep(0.18)
-            time.sleep(0.30)
+                time.sleep(0.16)
+            time.sleep(0.28)
 
         if checked_total < 2:
             return {"status": "error", "message": f"multiselect_too_few:{checked_total}"}
+        if caption_anchor and not reached_caption:
+            return {"status": "error", "message": f"multiselect_caption_missed:{checked_total}"}
 
         # 5. Click 合并转发 in MultiSelectToolBar
         merge_btn = uia_driver._find_by(
