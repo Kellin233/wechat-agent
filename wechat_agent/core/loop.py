@@ -242,6 +242,7 @@ class AgentLoop:
                                 config=self._config,
                                 provider=self._provider,
                                 event_id=event_id,
+                                deadline_monotonic=deadline,
                             )
                             try:
                                 executed = True

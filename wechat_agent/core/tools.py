@@ -37,6 +37,8 @@ class ToolContext:
     provider: LLMProvider | None = None
     event_id: str = ""
     raw_args: str = ""
+    # Absolute `time.monotonic()` turn deadline (0 = unset) so expensive tools can bound work.
+    deadline_monotonic: float = 0.0
     # Optional SessionRuntime injection for admin control-plane handlers that must reuse
     # the canonical runtime diagnosis/status paths instead of duplicating them.
     runtime: Any | None = None
