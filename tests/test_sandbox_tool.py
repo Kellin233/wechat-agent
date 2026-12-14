@@ -677,30 +677,31 @@ def test_sandbox_over_image_limit_returns_remaining_batch_list(tmp_path: Path) -
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
     ctx = _make_ctx(tmp_path, scope_id="group:synth-group-19")
-    files = [f"img{i}.png" for i in range(1, 7)]
+    files = [f"img{i}.png" for i in range(1, 12)]
     res = _h_run_code(
         ctx,
         {"code": "print('ok')", "output_files": files},
         http_client=client,
     )
 
-    assert len(res.outbound_media) == 4
-    assert downloaded == files[:4]
+    assert len(res.outbound_media) == 9
+    assert downloaded == files[:9]
     assert res.ok is False
-    assert res.data["sent_count"] == 4
-    assert res.data["requested_count"] == 6
-    assert res.data["not_attempted_files"] == ["img5.png", "img6.png"]
+    assert res.data["sent_count"] == 9
+    assert res.data["requested_count"] == 11
+    assert res.data["not_attempted_files"] == ["img10.png", "img11.png"]
     assert res.data["partial"] is True
     assert res.data["degraded"] is True
-    assert "已发出 4 张" in res.display_text
+    assert "已发出 9 张" in res.display_text
     assert "单次最多" in res.display_text
-    assert "img5.png" in res.display_text and "img6.png" in res.display_text
+    assert "img10.png" in res.display_text and "img11.png" in res.display_text
     assert "全部" not in res.display_text
 
 
 def test_code_sandbox_skill_documents_batch_limit() -> None:
     body = (REPO_ROOT / "skills" / "code_sandbox.md").read_text(encoding="utf-8")
-    assert "单次最多回传 4 张图片" in body
+    assert "单次最多回传 9 张图片" in body
+    assert "合并转发聊天记录" in body
     assert "分" in body and "剩余" in body and "不得宣称全部完成" in body
 
 

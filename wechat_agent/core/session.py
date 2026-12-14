@@ -203,6 +203,47 @@ class ProcessOutcome:
     output_tokens: int = 0
 
 
+def bundle_group_multi_media(
+    items: Sequence[OutboundItem],
+    *,
+    enabled: bool = True,
+    staging_chat: str = "",
+    min_media_items: int = 2,
+) -> tuple[OutboundItem, ...]:
+    """Pack group replies containing 2+ images/videos into a single `forward_bundle` chat record.
+
+    - Single image (sticker, wordcloud, single chart) stays direct `kind="image"`.
+    - File attachments (`kind="file"`) remain separate so they deliver via `send_file`.
+    - Already-bundled `forward_bundle` items pass through untouched.
+    """
+    if not enabled or not items or any(it.kind == "forward_bundle" for it in items):
+        return tuple(items)
+    media_items = [it for it in items if it.kind in ("image", "video") and it.media_url]
+    if len(media_items) < max(1, int(min_media_items)):
+        return tuple(items)
+
+    text_parts = [it.text.strip() for it in items if it.kind == "text" and (it.text or "").strip()]
+    file_items = [it for it in items if it.kind not in ("text", "image", "video")]
+    bundle_payload: dict[str, Any] = {
+        "text": "\n".join(text_parts),
+        "items": [
+            {
+                "kind": it.kind,
+                "mediaUrl": it.media_url,
+                "mediaFile": it.media_file,
+            }
+            for it in media_items
+        ],
+    }
+    if staging_chat:
+        bundle_payload["stagingChat"] = staging_chat
+    bundled = OutboundItem(
+        kind="forward_bundle",
+        text=json.dumps(bundle_payload, ensure_ascii=False),
+    )
+    return (bundled, *file_items)
+
+
 def pack_outbound_items(
     items: Sequence[OutboundItem],
     *,
@@ -911,7 +952,15 @@ class SessionRuntime:
         conversation_id: str,
         items: Sequence[OutboundItem],
     ) -> list[str]:
-        packed = pack_outbound_items(items, batch_images=bool(self.config.image_batch_enabled))
+        staged: Sequence[OutboundItem] = items
+        if conversation_id.endswith("@chatroom") and self.config.link_merge_forward:
+            staged = bundle_group_multi_media(
+                items,
+                enabled=True,
+                staging_chat=self.config.link_merge_forward_staging_chat,
+                min_media_items=2,
+            )
+        packed = pack_outbound_items(staged, batch_images=bool(self.config.image_batch_enabled))
         now = time.time()
         ids: list[str] = []
         for item in packed:

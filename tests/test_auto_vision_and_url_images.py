@@ -767,3 +767,71 @@ def test_extract_video_keyframes_grid_stitches_real_sheet(tmp_path: Path, monkey
     assert sheet is not None and sheet.is_file()
     assert len(captured_calls) == 1
     assert len(captured_calls[0]["raw_images"]) == 6
+
+
+def test_group_multi_image_replies_auto_merge_forward(tmp_path: Path) -> None:
+    from wechat_agent.config import AgentConfig
+    from wechat_agent.core.session import SessionRuntime, bundle_group_multi_media
+    from wechat_agent.core.tools import ToolRegistry
+    from wechat_agent.storage.db import Database
+    from wechat_agent.types import OutboundItem
+
+    # 1. Single image stays direct kind="image" (never wrapped in a chat record)
+    single = bundle_group_multi_media(
+        (
+            OutboundItem(kind="text", text="画好啦"),
+            OutboundItem(kind="image", media_url="/wechat/agent/media/only1.png", media_file="only1.png"),
+        ),
+        enabled=True,
+        staging_chat="文件传输助手",
+    )
+    assert [it.kind for it in single] == ["text", "image"]
+
+    # 2. 2+ images + text pack into ONE forward_bundle while preserving separate file attachments
+    multi = bundle_group_multi_media(
+        (
+            OutboundItem(kind="text", text="3 张图来啦"),
+            OutboundItem(kind="image", media_url="/wechat/agent/media/p1.png", media_file="p1.png"),
+            OutboundItem(kind="image", media_url="/wechat/agent/media/p2.png", media_file="p2.png"),
+            OutboundItem(kind="image", media_url="/wechat/agent/media/p3.png", media_file="p3.png"),
+            OutboundItem(kind="file", media_url="/wechat/agent/media/data.csv", media_file="data.csv"),
+        ),
+        enabled=True,
+        staging_chat="自定义中转",
+    )
+    assert [it.kind for it in multi] == ["forward_bundle", "file"]
+    payload = json.loads(multi[0].text)
+    assert payload["text"] == "3 张图来啦"
+    assert [x["mediaFile"] for x in payload["items"]] == ["p1.png", "p2.png", "p3.png"]
+    assert payload["stagingChat"] == "自定义中转"
+
+    # 3. SessionRuntime._enqueue_outbound_in_tx auto-bundles for groups, keeps image_batch for DMs
+    pdir = tmp_path / "personas"
+    pdir.mkdir()
+    (pdir / "assistant.txt").write_text("测试", encoding="utf-8")
+    cfg = AgentConfig(
+        data_dir=tmp_path / "data",
+        personas_dir=pdir,
+        link_merge_forward=True,
+        link_merge_forward_staging_chat="中转站",
+    )
+    db = Database(cfg.db_path)
+    rt = SessionRuntime(config=cfg, db=db, provider=_VisionCaptureProvider("ok"), registry=ToolRegistry())
+    items = (
+        OutboundItem(kind="text", text="沙箱生成了 2 张图"),
+        OutboundItem(kind="image", media_url="/wechat/agent/media/s1.png", media_file="s1.png"),
+        OutboundItem(kind="image", media_url="/wechat/agent/media/s2.png", media_file="s2.png"),
+    )
+    with db.transaction() as conn:
+        g_ids = rt._enqueue_outbound_in_tx(conn, conversation_id="g_multi@chatroom", items=items)
+        dm_ids = rt._enqueue_outbound_in_tx(conn, conversation_id="u_dm_user", items=items)
+    assert len(g_ids) == 1
+    assert len(dm_ids) == 2  # text + image_batch in DM
+    cmd_g = rt.poll_next_outbound(wait_seconds=0.1)
+    assert cmd_g is not None and cmd_g["kind"] == "forward_bundle"
+    assert json.loads(cmd_g["text"])["stagingChat"] == "中转站"
+    cmd_dm1 = rt.poll_next_outbound(wait_seconds=0.1)
+    cmd_dm2 = rt.poll_next_outbound(wait_seconds=0.1)
+    assert cmd_dm1 is not None and cmd_dm1["kind"] == "text"
+    assert cmd_dm2 is not None and cmd_dm2["kind"] == "image_batch"
+    db.close()

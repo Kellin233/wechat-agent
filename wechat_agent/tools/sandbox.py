@@ -31,7 +31,7 @@ from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
 from wechat_agent.types import OutboundItem, ToolResult
 
 MAX_OUTPUT_CHARS = 3500
-MAX_IMAGES = 4
+MAX_IMAGES = 9
 MAX_FILES = 3
 MAX_VIDEOS = 1
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
