@@ -27,6 +27,16 @@ from typing import Any, Sequence
 
 from wechat_agent.config import AgentConfig
 from wechat_agent.core.bubbles import split_conversational_bubbles
+from wechat_agent.core.coalescer import (
+    BurstBuffer as _BurstBuffer,
+    EmptyMentionBuffer as _EmptyMentionBuffer,
+    TurnCoalescer,
+    char_bigram_jaccard as _char_bigram_jaccard,
+    is_same_group_prompt as _is_same_group_prompt,
+    merge_burst_texts as _merge_burst_texts,
+    normalize_dedup_text as _normalize_dedup_text,
+    stronger_planner_trigger as _stronger_planner_trigger,
+)
 from wechat_agent.core.heartflow import (
     Arrival,
     GroupSignals,
@@ -90,31 +100,12 @@ _IMAGE_REF_HINT_RE = re.compile(
     r"(?:图|照片|截图|表情|画面|这张|那张|上面|刚才|这是谁|这谁|认一下|认认|帮我看|看看这|啥意思|什么意思|什么东西|什么梗|是谁)"
 )
 _LEGACY_QUOTE_SENDER_RE = re.compile(r"\[引用\s+([^：\]:\n]{1,40})[：:]")
-_PLANNER_TRIGGER_RANK: dict[str | None, int] = {
-    None: 0,
-    "alias_hit": 1,
-    "active_dialog": 2,
-    "free_reply": 3,
-    "group_repeater": 4,
-    "ambient_bubble": 5,
-    "empty_mention": 6,
-    "queued_followup": 7,
-    "silence_wake": 8,
-}
-
-
-def _stronger_planner_trigger(
-    a: PlannerTrigger | None, b: PlannerTrigger | None
-) -> PlannerTrigger | None:
-    return a if _PLANNER_TRIGGER_RANK.get(a, 99) <= _PLANNER_TRIGGER_RANK.get(b, 99) else b
-
 _matches_bot_display_name = matches_bot_display_name
 
 _DISMISS_DIALOG_RE = re.compile(r"^(?:没事了|退下吧?|闭嘴|好了没事|拜拜|先不用了|安静)[。！!~～\s]*$")
 _BLIND_MEDIA_PLACEHOLDER_RE = re.compile(
     r"^\[(?:表情包|图片|动画表情|用户发送了一个表情包|用户发送了一张图片|用户发送了一个动画表情[^\]]*|用户发送了一张图片[^\]]*)\]$"
 )
-_DEDUP_STRIP_RE = re.compile(r"[\s，。！？、~～….,!?:;'\"()（）【】\[\]《》<>—\-_]+")
 
 
 @dataclass
@@ -128,19 +119,6 @@ class _RepeaterState:
 
 def _normalize_repeat_key(text: str) -> str:
     return re.sub(r"\s+", "", (text or "").strip()).lower()
-
-
-def _normalize_dedup_text(text: str) -> str:
-    return _DEDUP_STRIP_RE.sub("", (text or "").strip()).lower()
-
-
-def _char_bigram_jaccard(a: str, b: str) -> float:
-    if len(a) < 2 or len(b) < 2:
-        return 1.0 if a == b else 0.0
-    sa = {a[i : i + 2] for i in range(len(a) - 1)}
-    sb = {b[i : i + 2] for i in range(len(b) - 1)}
-    union = len(sa | sb)
-    return (len(sa & sb) / union) if union else 0.0
 
 
 def build_dynamic_candidate_terms(
@@ -177,57 +155,6 @@ def matches_candidate_terms(text: str, terms: Sequence[str]) -> bool:
     if not s:
         return False
     return any(t.lower() in s for t in terms if t)
-
-
-@dataclass
-class _EmptyMentionBuffer:
-    """Same-sender follow-ups that arrive after a pure (text-less) @ mention."""
-
-    texts: list[str] = field(default_factory=list)
-    media: list[Any] = field(default_factory=list)
-    first_at: float = 0.0
-    last_at: float = 0.0
-
-
-@dataclass
-class _BurstBuffer:
-    texts: list[str] = field(default_factory=list)
-    media: list[Any] = field(default_factory=list)
-    mentioned: bool = False
-    allow_semantic_skip: bool = True
-    planner_trigger: PlannerTrigger | None = None
-    first_at: float = 0.0
-    last_at: float = 0.0
-    coalesced_task_ids: list[str] = field(default_factory=list)
-    co_senders: list[str] = field(default_factory=list)
-    primary_norm: str = ""
-    leader_privileged: bool = False
-
-
-def _is_same_group_prompt(norm_a: str, norm_b: str) -> bool:
-    if len(norm_a) < 2 or len(norm_b) < 2:
-        return False
-    if norm_a == norm_b:
-        return True
-    if len(norm_a) >= 6 and len(norm_b) >= 6 and _char_bigram_jaccard(norm_a, norm_b) >= 0.85:
-        return True
-    return False
-
-
-def _merge_burst_texts(texts: Sequence[str]) -> str:
-    """Collapse exact/consecutive duplicates in a user burst while preserving distinct intents."""
-    deduped: list[str] = []
-    seen_norm: set[str] = set()
-    for t in texts:
-        cleaned = (t or "").strip()
-        if not cleaned:
-            continue
-        norm = re.sub(r"\s+", "", cleaned).lower()
-        if norm in seen_norm:
-            continue
-        seen_norm.add(norm)
-        deduped.append(cleaned)
-    return "\n".join(deduped)
 
 
 @dataclass(frozen=True)
@@ -312,23 +239,34 @@ class SessionRuntime:
         # Last completed outbound turn per (scope, sender) for double-reply detection
         self._recent_completed_turns: dict[tuple[str, str], tuple[float, str]] = {}
         self._ambient_since_probe: dict[str, int] = {}
-        # Per-scope recent outbound text ring buffer for content-level output deduplication
-        self._recent_outbound: dict[str, deque[tuple[float, str]]] = {}
-        # Per-scope recent triggered group prompts for cross-speaker same-prompt deduplication
-        self._recent_group_prompts: dict[str, deque[tuple[float, str, str]]] = {}
         # Per-scope recent group image attachments (bridges WeChat split "send image" -> "@bot ask" turns)
         self._recent_group_images: dict[str, deque[tuple[float, str, str, MediaAttachment]]] = {}
         self._rng = random.Random()
-        # Per-(scope_id, sender_id) burst coalescing buffers
-        self._burst_cond = threading.Condition()
-        self._burst_buffers: dict[tuple[str, str], _BurstBuffer] = {}
-        # Dedicated pure-empty-@ debounce state (independent of global burst settings)
-        self._empty_mention_cond = threading.Condition()
-        self._empty_mention_buffers: dict[tuple[str, str], _EmptyMentionBuffer] = {}
+        # Unified empty-@ debounce, burst coalescing, and prompt/output deduplication
+        self.coalescer = TurnCoalescer(
+            output_dedup_window_s=config.output_dedup_window_s,
+            group_prompt_dedup_window_s=config.group_prompt_dedup_window_s,
+        )
         self.bot_identity = BotIdentityRegistry()
         self._self_nick: str = ""
         # Round-robin cursor so groups beyond `consolidation_max_groups` are not starved.
         self._consolidation_cursor: int = 0
+
+    @property
+    def _burst_cond(self) -> threading.Condition:
+        return self.coalescer.burst_cond
+
+    @property
+    def _burst_buffers(self) -> dict[tuple[str, str], _BurstBuffer]:
+        return self.coalescer.burst_buffers
+
+    @property
+    def _empty_mention_cond(self) -> threading.Condition:
+        return self.coalescer.empty_mention_cond
+
+    @property
+    def _empty_mention_buffers(self) -> dict[tuple[str, str], _EmptyMentionBuffer]:
+        return self.coalescer.empty_mention_buffers
 
     def _scope_lock(self, scope_id: str) -> threading.RLock:
         with self._scope_locks_guard:
@@ -713,79 +651,16 @@ class SessionRuntime:
         return fired
 
     def _is_duplicate_outbound(self, scope_id: str, text: str) -> bool:
-        """Return True if an exact or near-identical reply was just sent to this group."""
-        window_s = float(self.config.output_dedup_window_s)
-        if window_s <= 0:
-            return False
-        norm = _normalize_dedup_text(text)
-        if len(norm) < 2:
-            return False
-        now = time.time()
-        with self._rate_lock:
-            ring = self._recent_outbound.get(scope_id)
-            if not ring:
-                return False
-            while ring and (now - ring[0][0]) > window_s:
-                ring.popleft()
-            for _, prev in ring:
-                if norm == prev:
-                    return True
-                if len(norm) >= 12 and len(prev) >= 12 and _char_bigram_jaccard(norm, prev) >= 0.80:
-                    return True
-        return False
+        return self.coalescer.is_duplicate_outbound(scope_id, text)
 
     def _record_outbound_text(self, scope_id: str, text: str) -> None:
-        window_s = float(self.config.output_dedup_window_s)
-        if window_s <= 0:
-            return
-        norm = _normalize_dedup_text(text)
-        if len(norm) < 2:
-            return
-        now = time.time()
-        with self._rate_lock:
-            ring = self._recent_outbound.setdefault(scope_id, deque(maxlen=10))
-            while ring and (now - ring[0][0]) > window_s:
-                ring.popleft()
-            ring.append((now, norm))
+        self.coalescer.record_outbound_text(scope_id, text)
 
     def _claim_or_dedup_group_prompt(self, scope_id: str, sender_id: str, text: str) -> bool:
-        """Return True if a different speaker already triggered the same prompt recently in this group.
-
-        Otherwise claim it in the short window so subsequent copies within `group_prompt_dedup_window_s`
-        are suppressed with zero extra LLM calls.
-        """
-        window_s = float(self.config.group_prompt_dedup_window_s)
-        if window_s <= 0:
-            return False
-        norm = _normalize_dedup_text(text)
-        if len(norm) < 2:
-            return False
-        now = time.time()
-        with self._rate_lock:
-            ring = self._recent_group_prompts.setdefault(scope_id, deque(maxlen=16))
-            while ring and (now - ring[0][0]) > window_s:
-                ring.popleft()
-            for _, prev_sender, prev_norm in ring:
-                if prev_sender != sender_id and _is_same_group_prompt(norm, prev_norm):
-                    return True
-            ring.append((now, sender_id, norm))
-        return False
+        return self.coalescer.claim_or_dedup_group_prompt(scope_id, sender_id, text)
 
     def _release_group_prompt(self, scope_id: str, sender_id: str, text: str) -> None:
-        """Release a claimed group prompt if the leader chose [[SKIP]] without replying."""
-        norm = _normalize_dedup_text(text)
-        if len(norm) < 2:
-            return
-        with self._rate_lock:
-            ring = self._recent_group_prompts.get(scope_id)
-            if not ring:
-                return
-            kept = deque(
-                (ts, sid, pnorm)
-                for ts, sid, pnorm in ring
-                if not (sid == sender_id and pnorm == norm)
-            )
-            self._recent_group_prompts[scope_id] = kept
+        self.coalescer.release_group_prompt(scope_id, sender_id, text)
 
     def _remember_group_media(
         self,
@@ -1266,36 +1141,29 @@ class SessionRuntime:
                 # Issue #7: a same-sender text/image follow-up arriving while a bare @ is
                 # still inside its dedicated debounce window belongs to that single turn,
                 # never to a separate ambient/probe path.
-                if not is_stale_event:
-                    folded_into_empty = False
-                    with self._empty_mention_cond:
-                        buf_e = self._empty_mention_buffers.get((scope.scope_id, actor.user_id))
-                        if buf_e is not None:
-                            if clean_text:
-                                buf_e.texts.append(clean_text)
-                            if enriched_media:
-                                buf_e.media.extend(enriched_media)
-                            buf_e.last_at = time.monotonic()
-                            self.heartflow.note_arrival(
-                                scope.scope_id,
-                                self._heartflow_arrival(
-                                    scope_id=scope.scope_id,
-                                    sender_id=actor.user_id,
-                                    text=clean_text,
-                                    at_mono=time.monotonic(),
-                                    at_wall=time.time(),
-                                    is_media=bool(enriched_media),
-                                    has_url=bool(extract_urls(clean_text)),
-                                ),
-                            )
-                            self._empty_mention_cond.notify_all()
-                            folded_into_empty = True
-                    if folded_into_empty:
-                        return ProcessOutcome(
-                            accepted=True,
-                            ambient_only=True,
-                            reason="coalesced_into_empty_mention",
-                        )
+                if not is_stale_event and self.coalescer.try_fold_into_empty_mention(
+                    scope_id=scope.scope_id,
+                    sender_id=actor.user_id,
+                    text=clean_text,
+                    media=enriched_media,
+                ):
+                    self.heartflow.note_arrival(
+                        scope.scope_id,
+                        self._heartflow_arrival(
+                            scope_id=scope.scope_id,
+                            sender_id=actor.user_id,
+                            text=clean_text,
+                            at_mono=time.monotonic(),
+                            at_wall=time.time(),
+                            is_media=bool(enriched_media),
+                            has_url=bool(extract_urls(clean_text)),
+                        ),
+                    )
+                    return ProcessOutcome(
+                        accepted=True,
+                        ambient_only=True,
+                        reason="coalesced_into_empty_mention",
+                    )
 
                 gs = self._group_settings(scope.scope_id)
                 now_rt = time.time()
@@ -1440,93 +1308,52 @@ class SessionRuntime:
                 ),
             )
 
-        # Step 1.5: Burst coalescing (same-sender multi-bubble + cross-speaker same-prompt coalescing/dedup)
+        # Step 1.4 & 1.5: Unified TurnCoalescer (empty-@ debounce + burst coalescing + prompt dedup)
         coalesced_media = list(event.media)
         event_direct = bool(event.mentioned or refer_is_bot)
         coalesced_mentioned = event_direct
         coalesced_co_senders: list[str] = [actor.display_name]
-
-        # Step 1.4: Pure empty-@ dedicated debounce, independent of the global burst settings.
-        # The empty @ waits up to min(burst_max_wait_s, max(burst_quiet_s, empty_mention_quiet_s))
-        # for same-sender text/media, then either merges them into one direct turn or (when no
-        # content arrived) hands the bare @ to ReplyPlanner with empty_mention.
         empty_debounce_handled = False
         empty_debounce_no_content = False
-        empty_bkey = (scope.scope_id, actor.user_id)
+        claimed_group_prompt = False
+        claimed_prompt_text = ""
+
         if is_pure_empty_mention:
-            t_mono_e = time.monotonic()
-            with self._empty_mention_cond:
-                existing_e = self._empty_mention_buffers.get(empty_bkey)
-                if existing_e is not None:
-                    existing_e.last_at = t_mono_e
-                    self._empty_mention_cond.notify_all()
-                    joined_existing = True
-                else:
-                    self._empty_mention_buffers[empty_bkey] = _EmptyMentionBuffer(
-                        first_at=t_mono_e, last_at=t_mono_e
-                    )
-                    joined_existing = False
-            if joined_existing:
+            def _plan_empty(first_at: float, last_at: float) -> tuple[float, float]:
+                plan = self.heartflow.plan_debounce(
+                    scope.scope_id,
+                    is_group=True,
+                    is_empty_mention=True,
+                    first_at=first_at,
+                    last_at=last_at,
+                    same_author=True,
+                )
+                return plan.quiet_s, plan.max_wait_s
+
+            c_res = self.coalescer.coalesce_empty_mention(
+                scope_id=scope.scope_id,
+                sender_id=actor.user_id,
+                plan_window_fn=_plan_empty,
+            )
+            if not c_res.is_leader:
                 with self.db.transaction() as conn:
                     conn.execute(
                         "UPDATE inbox_tasks SET status = 'done', error = ?, updated_at = ? WHERE task_id = ?",
-                        ("coalesced_into_empty_mention", time.time(), task_id),
+                        (c_res.done_reason, time.time(), task_id),
                     )
-                return ProcessOutcome(
-                    accepted=True,
-                    ambient_only=True,
-                    reason="coalesced_into_empty_mention",
-                )
-
-            debounce = self.heartflow.plan_debounce(
-                scope.scope_id,
-                is_group=True,
-                is_empty_mention=True,
-                first_at=t_mono_e,
-                last_at=t_mono_e,
-                same_author=True,
-            )
-            quiet_s = debounce.quiet_s
-            max_wait_s = debounce.max_wait_s
-            with self._empty_mention_cond:
-                buf_e = self._empty_mention_buffers.get(empty_bkey)
-                while buf_e is not None:
-                    cur = time.monotonic()
-                    quiet_rem = (buf_e.last_at + quiet_s) - cur
-                    cap_rem = (buf_e.first_at + max_wait_s) - cur
-                    wait_for = min(quiet_rem, cap_rem)
-                    if wait_for <= 0.0:
-                        break
-                    self._empty_mention_cond.wait(timeout=wait_for)
-                    buf_e = self._empty_mention_buffers.get(empty_bkey)
-                drained_e = self._empty_mention_buffers.pop(empty_bkey, buf_e)
+                return ProcessOutcome(accepted=True, ambient_only=True, reason=c_res.done_reason)
             empty_debounce_handled = True
-            follow_texts = [t for t in (drained_e.texts if drained_e else []) if t]
-            follow_media = list(drained_e.media if drained_e else [])
-            heartflow_batch_size = max(
-                1, 1 + len(follow_texts) + len(follow_media)
-            )
-            heartflow_batch_span_s = (
-                max(0.0, drained_e.last_at - drained_e.first_at)
-                if drained_e is not None
-                else 0.0
-            )
-            if follow_texts or follow_media:
-                merged_empty_text = _merge_burst_texts(follow_texts)
-                if merged_empty_text:
-                    clean_text = merged_empty_text
-                coalesced_media = follow_media
-                coalesced_mentioned = True
-                allow_semantic_skip = False
-                planner_trigger = None
-            else:
-                empty_debounce_no_content = True
-                coalesced_mentioned = True
-                allow_semantic_skip = True
-                planner_trigger = "empty_mention"
+            empty_debounce_no_content = c_res.empty_no_content
+            heartflow_batch_size = c_res.batch_size
+            heartflow_batch_span_s = c_res.batch_span_s
+            if not c_res.empty_no_content:
+                if c_res.merged_text:
+                    clean_text = c_res.merged_text
+                coalesced_media = list(c_res.media)
+            coalesced_mentioned = c_res.mentioned
+            allow_semantic_skip = c_res.allow_semantic_skip
+            planner_trigger = c_res.planner_trigger
 
-        claimed_group_prompt = False
-        claimed_prompt_text = ""
         prompt_dedup_eligible = bool(
             scope.scope_type == "group"
             and matched is None
@@ -1543,14 +1370,11 @@ class SessionRuntime:
             and auto_url is None
             and planner_trigger not in ("group_repeater", "ambient_bubble")
         ):
-            bkey = (scope.scope_id, actor.user_id)
-            norm_prompt = _normalize_dedup_text(clean_text) if prompt_dedup_eligible else ""
-            t_mono = time.monotonic()
             burst_arrival = self._heartflow_arrival(
                 scope_id=scope.scope_id,
                 sender_id=actor.user_id,
                 text=clean_text,
-                at_mono=t_mono,
+                at_mono=time.monotonic(),
                 at_wall=time.time(),
                 is_mention=event.mentioned,
                 is_quote_bot=refer_is_bot,
@@ -1558,125 +1382,51 @@ class SessionRuntime:
                 is_pure_emoji=is_pure_emoji_text(clean_text),
                 has_url=bool(extract_urls(clean_text)),
             )
-            group_coalesced = False
-            group_prompt_dup = False
-            with self._burst_cond:
-                existing = self._burst_buffers.get(bkey)
-                if existing is not None:
-                    # Same-sender follower: append into leader's buffer and exit
-                    if clean_text:
-                        existing.texts.append(clean_text)
-                    if event.media:
-                        existing.media.extend(event.media)
-                    existing.mentioned = existing.mentioned or event_direct
-                    existing.allow_semantic_skip = existing.allow_semantic_skip and allow_semantic_skip
-                    existing.planner_trigger = _stronger_planner_trigger(
-                        existing.planner_trigger, planner_trigger
-                    )
-                    existing.last_at = t_mono
-                    existing.coalesced_task_ids.append(task_id)
-                    self.heartflow.note_arrival(scope.scope_id, burst_arrival)
-                    self._burst_cond.notify_all()
-                    is_leader = False
-                else:
-                    # Cross-speaker same-prompt coalescing ONLY between unprivileged regular members
-                    is_privileged_actor = bool(actor.is_admin or actor.capabilities)
-                    peer_buf: _BurstBuffer | None = None
-                    if prompt_dedup_eligible and not is_privileged_actor and len(norm_prompt) >= 2:
-                        for (s_id, u_id), cand in self._burst_buffers.items():
-                            if (
-                                s_id == scope.scope_id
-                                and u_id != actor.user_id
-                                and not cand.leader_privileged
-                                and cand.primary_norm
-                                and _is_same_group_prompt(norm_prompt, cand.primary_norm)
-                            ):
-                                peer_buf = cand
-                                break
-                    if peer_buf is not None:
-                        if actor.display_name not in peer_buf.co_senders:
-                            peer_buf.co_senders.append(actor.display_name)
-                        peer_buf.mentioned = peer_buf.mentioned or event_direct
-                        peer_buf.allow_semantic_skip = peer_buf.allow_semantic_skip and allow_semantic_skip
-                        peer_buf.planner_trigger = _stronger_planner_trigger(
-                            peer_buf.planner_trigger, planner_trigger
-                        )
-                        peer_buf.last_at = t_mono
-                        peer_buf.coalesced_task_ids.append(task_id)
-                        self.heartflow.note_arrival(scope.scope_id, burst_arrival)
-                        self._burst_cond.notify_all()
-                        is_leader = False
-                        group_coalesced = True
-                    elif prompt_dedup_eligible and self._claim_or_dedup_group_prompt(
-                        scope.scope_id, actor.user_id, clean_text
-                    ):
-                        is_leader = False
-                        group_prompt_dup = True
-                    else:
-                        if prompt_dedup_eligible:
-                            claimed_group_prompt = True
-                            claimed_prompt_text = clean_text
-                        buf = _BurstBuffer(
-                            texts=[clean_text] if clean_text else [],
-                            media=list(event.media),
-                            mentioned=event_direct,
-                            allow_semantic_skip=allow_semantic_skip,
-                            planner_trigger=planner_trigger,
-                            first_at=t_mono,
-                            last_at=t_mono,
-                            co_senders=[actor.display_name],
-                            primary_norm=norm_prompt,
-                            leader_privileged=is_privileged_actor,
-                        )
-                        self._burst_buffers[bkey] = buf
-                        is_leader = True
 
-            if not is_leader:
-                done_reason = (
-                    "group_same_prompt_deduped"
-                    if group_prompt_dup
-                    else ("coalesced_into_group_burst" if group_coalesced else "coalesced_into_burst")
+            def _plan_burst(first_at: float, last_at: float) -> tuple[float, float]:
+                plan = self.heartflow.plan_debounce(
+                    scope.scope_id,
+                    is_group=True,
+                    is_empty_mention=False,
+                    first_at=first_at,
+                    last_at=last_at,
+                    same_author=True,
                 )
+                return plan.quiet_s, plan.max_wait_s
+
+            c_res = self.coalescer.coalesce_burst(
+                scope_id=scope.scope_id,
+                sender_id=actor.user_id,
+                sender_name=actor.display_name,
+                is_privileged_actor=bool(actor.is_admin or actor.capabilities),
+                task_id=task_id,
+                clean_text=clean_text,
+                media=event.media,
+                event_direct=event_direct,
+                allow_semantic_skip=allow_semantic_skip,
+                planner_trigger=planner_trigger,
+                prompt_dedup_eligible=prompt_dedup_eligible,
+                plan_window_fn=_plan_burst,
+                on_follower_arrival=lambda: self.heartflow.note_arrival(scope.scope_id, burst_arrival),
+            )
+            if not c_res.is_leader:
                 with self.db.transaction() as conn:
                     conn.execute(
                         "UPDATE inbox_tasks SET status = 'done', error = ?, updated_at = ? WHERE task_id = ?",
-                        (done_reason, time.time(), task_id),
+                        (c_res.done_reason, time.time(), task_id),
                     )
-                return ProcessOutcome(accepted=True, ambient_only=True, reason=done_reason)
-
-            # Leader: wait for quiet window (up to burst_max_wait_s), then drain merged batch atomically
-            debounce = self.heartflow.plan_debounce(
-                scope.scope_id,
-                is_group=True,
-                is_empty_mention=False,
-                first_at=buf.first_at,
-                last_at=buf.last_at,
-                same_author=True,
-            )
-            quiet_s = debounce.quiet_s
-            max_wait_s = debounce.max_wait_s
-            with self._burst_cond:
-                while True:
-                    cur = time.monotonic()
-                    quiet_rem = (buf.last_at + quiet_s) - cur
-                    cap_rem = (buf.first_at + max_wait_s) - cur
-                    wait_for = min(quiet_rem, cap_rem)
-                    if wait_for <= 0.0:
-                        break
-                    self._burst_cond.wait(timeout=wait_for)
-                drained = self._burst_buffers.pop(bkey, buf)
-
-            merged_text = _merge_burst_texts(drained.texts)
-            if merged_text:
-                clean_text = merged_text
-            coalesced_media = list(drained.media)
-            coalesced_mentioned = drained.mentioned
-            allow_semantic_skip = drained.allow_semantic_skip
-            planner_trigger = None if (coalesced_mentioned or not allow_semantic_skip) else drained.planner_trigger
-            heartflow_batch_size = max(1, len(drained.texts))
-            heartflow_batch_span_s = max(0.0, drained.last_at - drained.first_at)
-            if drained.co_senders:
-                coalesced_co_senders = list(drained.co_senders)
+                return ProcessOutcome(accepted=True, ambient_only=True, reason=c_res.done_reason)
+            clean_text = c_res.merged_text
+            coalesced_media = list(c_res.media)
+            coalesced_mentioned = c_res.mentioned
+            allow_semantic_skip = c_res.allow_semantic_skip
+            planner_trigger = c_res.planner_trigger
+            heartflow_batch_size = c_res.batch_size
+            heartflow_batch_span_s = c_res.batch_span_s
+            claimed_group_prompt = c_res.claimed_group_prompt
+            claimed_prompt_text = c_res.claimed_prompt_text
+            if c_res.co_senders:
+                coalesced_co_senders = list(c_res.co_senders)
         elif not empty_debounce_handled and prompt_dedup_eligible:
             if self._claim_or_dedup_group_prompt(scope.scope_id, actor.user_id, clean_text):
                 with self.db.transaction() as conn:
