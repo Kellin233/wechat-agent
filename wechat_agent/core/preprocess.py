@@ -201,10 +201,13 @@ def parse_wechat_appmsg_xml(raw_xml: str, *, _depth: int = 0) -> ParsedInbound |
     if xml_start < 0:
         return None
     fragment = raw[xml_start:]
+    # WeChat sometimes embeds `<?xml version="1.0"?>` INSIDE `<msg>` (e.g. `<msg><?xml version="1.0"?><appmsg>`),
+    # which causes ElementTree.fromstring to raise ParseError unless stripped first.
+    clean_fragment = re.sub(r"<\?xml[^?]*\?>", "", fragment)
 
     appmsg: ET.Element | None = None
     try:
-        root = ET.fromstring(fragment)
+        root = ET.fromstring(clean_fragment)
         appmsg = root if root.tag == "appmsg" else root.find("appmsg")
     except Exception:
         appmsg = None

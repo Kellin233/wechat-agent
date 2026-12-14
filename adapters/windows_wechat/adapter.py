@@ -971,30 +971,61 @@ def _resolve_full_record_xml(db: WeChatDB, conv_id: str, local_id: int, raw_xml:
     return raw_xml
 
 
-def _lookup_full_record_by_svrid(db: WeChatDB, conv_id: str, svrid: str) -> str:
-    """Locate an earlier forwarded chat log in WeChatDB by server_id and return its full decompressed XML."""
+def _lookup_full_record_by_svrid(
+    db: WeChatDB,
+    conv_id: str,
+    svrid: str,
+    *,
+    refer_createtime: str = "",
+) -> str:
+    """Locate an earlier forwarded chat log in WeChatDB by create_time / server_id and return its full XML."""
     sv = (svrid or "").strip()
-    if not sv or sv == "0":
+    ct = (refer_createtime or "").strip()
+    if (not sv or sv == "0") and not ct:
         return ""
     try:
-        recent = db.get_messages(conv_id, limit=80)
-        for m in recent:
-            sid = str(m.get("server_id") or "").strip()
-            lid = int(m.get("local_id") or 0)
-            if sid == sv and lid > 0:
-                row = db.get_message_row(conv_id, lid)
-                if row and row.get("content"):
-                    dec = _decompress_db_content(row.get("content"))
+        recent = db.get_messages(conv_id, limit=250)
+        # Fast path: match exact create_time on a card message whose decompressed content already has <recorditem>
+        if ct and ct.isdigit():
+            ct_int = int(ct)
+            for m in recent:
+                if int(m.get("create_time") or 0) != ct_int:
+                    continue
+                if str(m.get("type") or "") != "\u6587\u4ef6/\u94fe\u63a5/\u5361\u7247":
+                    continue
+                dec = _decompress_db_content(m.get("content"))
+                _, stripped = split_group_content(dec)
+                if "<recorditem" in stripped:
+                    return stripped
+                lid = int(m.get("local_id") or 0)
+                if lid > 0:
+                    row = db.get_message_row(conv_id, lid)
+                    if row and row.get("content"):
+                        dec2 = _decompress_db_content(row.get("content"))
+                        _, stripped2 = split_group_content(dec2)
+                        if "<recorditem" in stripped2:
+                            return stripped2
+        # Fallback: verify exact server_id via get_message_row on recent card rows
+        if sv and sv != "0":
+            for m in recent:
+                if str(m.get("type") or "") != "\u6587\u4ef6/\u94fe\u63a5/\u5361\u7247":
+                    continue
+                lid = int(m.get("local_id") or 0)
+                if lid <= 0:
+                    continue
+                sid = str(m.get("server_id") or "").strip()
+                if sid == sv:
+                    dec = _decompress_db_content(m.get("content"))
                     _, stripped = split_group_content(dec)
                     if "<recorditem" in stripped:
                         return stripped
-            elif not sid and lid > 0 and str(m.get("type") or "") == "\u6587\u4ef6/\u94fe\u63a5/\u5361\u7247":
-                row = db.get_message_row(conv_id, lid)
-                if row and str(row.get("server_id") or "").strip() == sv and row.get("content"):
-                    dec = _decompress_db_content(row.get("content"))
-                    _, stripped = split_group_content(dec)
-                    if "<recorditem" in stripped:
-                        return stripped
+                if not sid:
+                    row = db.get_message_row(conv_id, lid)
+                    if row and str(row.get("server_id") or "").strip() == sv and row.get("content"):
+                        dec = _decompress_db_content(row.get("content"))
+                        _, stripped = split_group_content(dec)
+                        if "<recorditem" in stripped:
+                            return stripped
     except Exception:
         pass
     return ""
@@ -1106,10 +1137,12 @@ def parse_appmsg_xml(xml_text: str, *, db: WeChatDB | None = None, conv_id: str 
     if xml_start < 0:
         return ""
     fragment = raw[xml_start:]
+    # WeChat sometimes writes `<msg><?xml version="1.0"?><appmsg>`, strip inner XML decl first
+    clean_fragment = re.sub(r"<\?xml[^?]*\?>", "", fragment)
 
     appmsg: ET.Element | None = None
     try:
-        root = ET.fromstring(fragment)
+        root = ET.fromstring(clean_fragment)
         appmsg = root if root.tag == "appmsg" else root.find("appmsg")
     except Exception:
         appmsg = None
@@ -1131,16 +1164,19 @@ def parse_appmsg_xml(xml_text: str, *, db: WeChatDB | None = None, conv_id: str 
     if app_type == "57":
         refer_name = _xml_text(appmsg, "refermsg/displayname") or _fallback("displayname")
         refer_svrid = _xml_text(appmsg, "refermsg/svrid") or _fallback("svrid")
+        refer_ct = _xml_text(appmsg, "refermsg/createtime") or _fallback("createtime")
         refer_content = _xml_text(appmsg, "refermsg/content") or _fallback("content")
         # If quoting a forwarded chat log whose refermsg stub lacks <recorditem>, look up original full XML in DB!
         if (
             db is not None
             and conv_id
-            and refer_svrid
+            and (refer_svrid or refer_ct)
             and ("<type>19</type>" in refer_content or "<type>40</type>" in refer_content)
             and "<recorditem" not in refer_content
         ):
-            full_ref = _lookup_full_record_by_svrid(db, conv_id, refer_svrid)
+            full_ref = _lookup_full_record_by_svrid(
+                db, conv_id, refer_svrid, refer_createtime=refer_ct
+            )
             if full_ref:
                 refer_content = full_ref
         if "<msg" in refer_content or "<appmsg" in refer_content:

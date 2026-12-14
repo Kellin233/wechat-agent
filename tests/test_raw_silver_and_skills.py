@@ -239,9 +239,10 @@ def test_read_time_folding_and_forward_xml_parsing() -> None:
     assert parsed is not None and parsed.msg_type == "forward"
     assert "[Alice] 第一句" in parsed.content and "[Bob] [图片]" in parsed.content
 
-    # Deeply nested matryoshka forwarded chat log (datatype=17 with <recordxml>)
+    # Deeply nested matryoshka forwarded chat log (datatype=17 with <recordxml>),
+    # including WeChat's real-world quirk `<msg><?xml version="1.0"?><appmsg>`
     nested_fwd_xml = (
-        "<msg><appmsg><type>19</type><title>群聊的聊天记录</title>"
+        "<msg><?xml version=\"1.0\"?>\n<appmsg><type>19</type><title>群聊的聊天记录</title>"
         "<des>Nemo_: [聊天记录]</des>"
         "<recorditem><![CDATA[<recordinfo><datalist count='1'>"
         "<dataitem datatype='17'><datatitle>群聊的聊天记录</datatitle><sourcename>Nemo_</sourcename>"
