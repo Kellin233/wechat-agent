@@ -63,15 +63,19 @@ if hasattr(ssl, "OP_IGNORE_UNEXPECTED_EOF"):
 
 
 def user_setting(name: str, default: str = "") -> str:
-    value = os.environ.get(name)
-    if value:
-        return value
+    # Prefer live HKCU\Environment so config updates take effect on adapter restart
+    # even when a long-lived supervisor.py process holds older inherited env vars.
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
             value, _ = winreg.QueryValueEx(key, name)
-            return str(value)
+            if str(value).strip():
+                return str(value)
     except OSError:
-        return default
+        pass
+    value = os.environ.get(name)
+    if value:
+        return value
+    return default
 
 
 def required_setting(name: str) -> str:
