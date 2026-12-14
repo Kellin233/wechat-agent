@@ -172,6 +172,55 @@ class ProcessOutcome:
     output_tokens: int = 0
 
 
+def pack_outbound_items(
+    items: Sequence[OutboundItem],
+    *,
+    batch_images: bool = True,
+) -> tuple[OutboundItem, ...]:
+    """Pack consecutive `image` items (2+) into a single `image_batch` command.
+
+    A single image stays `kind="image"` for full backward compatibility with
+    stickers, wordclouds, and single-plot sandbox runs.
+    """
+    if not batch_images or len(items) < 2:
+        return tuple(items)
+    out: list[OutboundItem] = []
+    img_run: list[OutboundItem] = []
+
+    def _flush_imgs() -> None:
+        if not img_run:
+            return
+        if len(img_run) == 1:
+            out.append(img_run[0])
+        else:
+            payload = {
+                "items": [
+                    {"mediaUrl": it.media_url, "mediaFile": it.media_file}
+                    for it in img_run
+                    if it.media_url
+                ]
+            }
+            if len(payload["items"]) >= 2:
+                out.append(
+                    OutboundItem(
+                        kind="image_batch",
+                        text=json.dumps(payload, ensure_ascii=False),
+                    )
+                )
+            else:
+                out.extend(img_run)
+        img_run.clear()
+
+    for item in items:
+        if item.kind == "image" and item.media_url:
+            img_run.append(item)
+        else:
+            _flush_imgs()
+            out.append(item)
+    _flush_imgs()
+    return tuple(out)
+
+
 class SessionRuntime:
     def __init__(
         self,
@@ -735,9 +784,10 @@ class SessionRuntime:
         conversation_id: str,
         items: Sequence[OutboundItem],
     ) -> list[str]:
+        packed = pack_outbound_items(items, batch_images=bool(self.config.image_batch_enabled))
         now = time.time()
         ids: list[str] = []
-        for item in items:
+        for item in packed:
             cid = f"wechat-{uuid.uuid4().hex[:20]}"
             conn.execute(
                 """

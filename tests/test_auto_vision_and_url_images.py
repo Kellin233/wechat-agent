@@ -267,3 +267,41 @@ def test_parse_xiaohongshu_rich_sends_individual_original_images(tmp_path: Path,
     assert "拼成" not in text
     for item in media:
         assert (tmp_path / item.media_file).is_file()
+
+
+def test_pack_outbound_items_batches_consecutive_images() -> None:
+    from wechat_agent.core.session import pack_outbound_items
+    from wechat_agent.types import OutboundItem
+
+    # Single image stays kind="image"
+    single = pack_outbound_items(
+        (
+            OutboundItem(kind="text", text="标题"),
+            OutboundItem(kind="image", media_url="/wechat/agent/media/a.jpg", media_file="a.jpg"),
+        )
+    )
+    assert [it.kind for it in single] == ["text", "image"]
+
+    # 3 consecutive images pack into 1 image_batch command preserving order
+    multi = pack_outbound_items(
+        (
+            OutboundItem(kind="text", text="标题"),
+            OutboundItem(kind="image", media_url="/wechat/agent/media/1.jpg", media_file="1.jpg"),
+            OutboundItem(kind="image", media_url="/wechat/agent/media/2.jpg", media_file="2.jpg"),
+            OutboundItem(kind="image", media_url="/wechat/agent/media/3.jpg", media_file="3.jpg"),
+            OutboundItem(kind="file", media_url="/wechat/agent/media/g.html", media_file="game.html"),
+        )
+    )
+    assert [it.kind for it in multi] == ["text", "image_batch", "file"]
+    payload = json.loads(multi[1].text)
+    assert [x["mediaFile"] for x in payload["items"]] == ["1.jpg", "2.jpg", "3.jpg"]
+
+    # Disabled flag keeps items unpacked
+    raw = pack_outbound_items(
+        (
+            OutboundItem(kind="image", media_url="/wechat/agent/media/1.jpg", media_file="1.jpg"),
+            OutboundItem(kind="image", media_url="/wechat/agent/media/2.jpg", media_file="2.jpg"),
+        ),
+        batch_images=False,
+    )
+    assert [it.kind for it in raw] == ["image", "image"]

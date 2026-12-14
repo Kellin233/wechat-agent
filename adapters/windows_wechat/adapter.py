@@ -1,4 +1,5 @@
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import hashlib
 import html
@@ -82,6 +83,7 @@ def required_setting(name: str) -> str:
 BRIDGE = required_setting("WECHAT_BRIDGE_URL").rstrip("/")
 TOKEN = required_setting("WECHAT_AGENT_TOKEN")
 TARGET = required_setting("WECHAT_TARGET")
+IMAGE_BATCH_SIZE = max(1, min(9, int(user_setting("WECHAT_IMAGE_BATCH_SIZE", "9") or "9")))
 
 _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, MUTEX_NAME)
 if ctypes.windll.kernel32.GetLastError() == 183:
@@ -170,6 +172,109 @@ def download_outbound_file(media_url: str, media_file: str, command_id: str) -> 
     tmp.write_bytes(raw)
     tmp.replace(target)
     return target
+
+
+def download_media_batch(items: list[dict]) -> list[Path]:
+    """Download multiple outbound images concurrently to local cache before GUI paste."""
+    clean = [
+        (str(it.get("mediaUrl") or ""), str(it.get("mediaFile") or f"batch_{idx}.jpg"))
+        for idx, it in enumerate(items)
+        if isinstance(it, dict) and it.get("mediaUrl")
+    ]
+    if not clean:
+        return []
+    if len(clean) == 1:
+        return [download_sticker_cached(clean[0][0], clean[0][1])]
+    with ThreadPoolExecutor(max_workers=min(4, len(clean))) as pool:
+        return list(pool.map(lambda pair: download_sticker_cached(pair[0], pair[1]), clean))
+
+
+def _paste_files_chunk_and_send(gui: WeChatGUI, paths: list[Path]) -> bool:
+    """Paste multiple image/file paths into the currently focused WeChat chat input box at once."""
+    valid = [str(p.resolve()) for p in paths if p.is_file()]
+    if not valid:
+        return False
+    if len(valid) == 1:
+        resp = gui.send_image(valid[0], who=None, verify=False)
+        return bool(
+            isinstance(resp, dict)
+            and str(resp.get("status") or "").lower() in ("success", "ok", "\u6210\u529f")
+        ) or (not isinstance(resp, dict) and bool(resp))
+
+    edit = gui._uia_edit_control()
+    if edit is not None:
+        if not gui.copy_files_to_clipboard(valid):
+            return False
+        time.sleep(0.35)
+        try:
+            edit.SetFocus()
+            edit.SendKeys("{Ctrl}a{Delete}", waitTime=0.1)
+            pasted = False
+            for _attempt in range(3):
+                edit.SendKeys("{Ctrl}v", waitTime=0.15)
+                if gui._uia_has_draft(edit, wait=6.0):
+                    pasted = True
+                    break
+                time.sleep(0.3)
+            if not pasted:
+                print("[outbound:batch-uia-no-draft]", len(valid), flush=True)
+                return False
+            try:
+                wx_rhythm.gate("send-file")
+            except Exception:
+                pass
+            edit.SendKeys("{Enter}", waitTime=0.1)
+            try:
+                wx_rhythm.nap(1.5)
+            except Exception:
+                time.sleep(1.5)
+            return True
+        except Exception as exc:
+            print("[outbound:batch-uia-error]", repr(exc), flush=True)
+            return False
+
+    # Fallback when UIA edit control is unavailable: send individually
+    all_ok = True
+    for p in valid:
+        resp = gui.send_image(p, who=None, verify=False)
+        ok = (
+            isinstance(resp, dict)
+            and str(resp.get("status") or "").lower() in ("success", "ok", "\u6210\u529f")
+        ) or (not isinstance(resp, dict) and bool(resp))
+        if not ok:
+            all_ok = False
+    return all_ok
+
+
+def send_images_batch_to_open_chat(gui: WeChatGUI, paths: list[Path]) -> dict:
+    """Send a list of images into the ALREADY OPEN WeChat chat using multi-file clipboard paste."""
+    if not paths:
+        return {"status": "error", "message": "empty_image_batch"}
+    if not gui.ensure_visible():
+        return {"status": "error", "message": "wechat_window_not_visible"}
+    chunk_size = max(1, min(9, IMAGE_BATCH_SIZE))
+    sent_chunks = 0
+    for idx in range(0, len(paths), chunk_size):
+        chunk = paths[idx : idx + chunk_size]
+        ok = _paste_files_chunk_and_send(gui, chunk)
+        if not ok and len(chunk) > 1:
+            # Safe per-image fallback so a clipboard quirk never loses images
+            print("[outbound:batch-fallback-single]", len(chunk), flush=True)
+            ok = True
+            for single in chunk:
+                resp = gui.send_image(str(single), who=None, verify=False)
+                s_ok = (
+                    isinstance(resp, dict)
+                    and str(resp.get("status") or "").lower() in ("success", "ok", "\u6210\u529f")
+                ) or (not isinstance(resp, dict) and bool(resp))
+                if not s_ok:
+                    ok = False
+        if not ok:
+            return {"status": "error", "message": f"image_batch_chunk_failed:{idx}"}
+        sent_chunks += 1
+        if idx + chunk_size < len(paths):
+            time.sleep(0.8)
+    return {"status": "success", "message": f"image_batch_sent:{len(paths)}_in_{sent_chunks}_paste"}
 
 
 def prepare_upload_image(path: Path) -> tuple[str, str]:
@@ -1070,10 +1175,17 @@ def main() -> None:
                         return True
                     return int(row.get("sender_id") or 0) == 2
 
-                def _verify_in_db(expected_kind: str, expected_text: str, timeout_s: float = 5.0) -> bool:
+                def _verify_in_db(
+                    expected_kind: str,
+                    expected_text: str,
+                    timeout_s: float = 5.0,
+                    expected_count: int = 1,
+                ) -> bool:
                     deadline = time.time() + timeout_s
+                    target_n = max(1, int(expected_count))
                     while time.time() < deadline:
-                        recent = db.get_messages(conversation_id, limit=10)
+                        recent = db.get_messages(conversation_id, limit=max(10, target_n + 6))
+                        matched_n = 0
                         for row in recent:
                             if int(row.get("sort_seq") or 0) <= before_sort_seq:
                                 continue
@@ -1081,17 +1193,30 @@ def main() -> None:
                                 continue
                             if expected_kind == "image":
                                 if str(row.get("type") or "") == "\u56fe\u7247":
-                                    return True
+                                    matched_n += 1
                             elif expected_kind == "file":
                                 rtype = str(row.get("type") or "")
                                 if rtype in ("\u6587\u4ef6/\u94fe\u63a5/\u5361\u7247", "\u6587\u4ef6"):
-                                    return True
+                                    matched_n += 1
                             else:
                                 raw_c = str(row.get("content") or "")
                                 _, stripped_c = split_group_content(raw_c)
                                 if raw_c == expected_text or stripped_c == expected_text:
-                                    return True
+                                    matched_n += 1
+                            if matched_n >= target_n:
+                                return True
                         time.sleep(0.35)
+                    # For multi-image batches, if at least 1 image landed in DB, accept rather than re-sending duplicates
+                    if expected_kind == "image" and target_n > 1:
+                        recent = db.get_messages(conversation_id, limit=max(12, target_n + 6))
+                        landed = sum(
+                            1
+                            for row in recent
+                            if int(row.get("sort_seq") or 0) > before_sort_seq
+                            and _is_self_row(row)
+                            and str(row.get("type") or "") == "\u56fe\u7247"
+                        )
+                        return landed > 0
                     return False
 
                 def _is_ok(resp) -> bool:
@@ -1198,7 +1323,32 @@ def main() -> None:
                 is_group_conv = conversation_id.endswith("@chatroom")
 
                 if is_group_conv:
-                    if kind == "image" and command.get("mediaUrl"):
+                    if kind == "image_batch":
+                        try:
+                            batch_obj = json.loads(text) if text else {}
+                            batch_items = list(batch_obj.get("items") or [])
+                        except Exception:
+                            batch_items = []
+                        local_imgs = download_media_batch(batch_items)
+                        if not local_imgs:
+                            response = {"status": "error", "message": "empty_image_batch"}
+                        else:
+                            with gui_lock:
+                                gui_inst = get_gui()
+                                if _open_group_ui(gui_inst):
+                                    response = send_images_batch_to_open_chat(gui_inst, local_imgs)
+                                else:
+                                    response = {"status": "error", "message": "group_chat_open_failed"}
+                            if _is_ok(response) and _verify_in_db(
+                                "image",
+                                "",
+                                timeout_s=max(6.0, min(18.0, 1.2 * len(local_imgs))),
+                                expected_count=len(local_imgs),
+                            ):
+                                response = {"status": "success", "message": "group_image_batch_verified"}
+                            elif _is_ok(response):
+                                response = {"status": "error", "message": "group_image_batch_unverified"}
+                    elif kind == "image" and command.get("mediaUrl"):
                         media_url = str(command.get("mediaUrl"))
                         media_file = str(command.get("mediaFile") or "sticker.png")
                         local_img = download_sticker_cached(media_url, media_file)
@@ -1237,6 +1387,31 @@ def main() -> None:
                             response = {"status": "success", "message": "group_msg_verified"}
                         elif _is_ok(response):
                             response = {"status": "error", "message": "group_msg_unverified"}
+                elif kind == "image_batch":
+                    try:
+                        batch_obj = json.loads(text) if text else {}
+                        batch_items = list(batch_obj.get("items") or [])
+                    except Exception:
+                        batch_items = []
+                    local_imgs = download_media_batch(batch_items)
+                    if not local_imgs:
+                        response = {"status": "error", "message": "empty_image_batch"}
+                    else:
+                        with gui_lock:
+                            gui_inst = get_gui()
+                            if gui_inst.open_chat(display_name):
+                                response = send_images_batch_to_open_chat(gui_inst, local_imgs)
+                            else:
+                                response = {"status": "error", "message": "dm_chat_open_failed"}
+                        if _is_ok(response) and _verify_in_db(
+                            "image",
+                            "",
+                            timeout_s=max(6.0, min(18.0, 1.2 * len(local_imgs))),
+                            expected_count=len(local_imgs),
+                        ):
+                            response = {"status": "success", "message": "dm_image_batch_verified"}
+                        elif _is_ok(response):
+                            response = {"status": "error", "message": "dm_image_batch_unverified"}
                 elif kind == "file" and command.get("mediaUrl"):
                     media_url = str(command.get("mediaUrl"))
                     media_file = str(command.get("mediaFile") or "attachment.bin")
