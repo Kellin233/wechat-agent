@@ -53,6 +53,74 @@ _PY_IMAGE_CODE_RE = re.compile(
     r"imshow\s*\(|cv2\s*\.(?:imwrite|imshow)|turtle\b)"
 )
 
+# Bound the whole sandbox call (exec + artifact downloads) inside the turn budget.
+SANDBOX_LOOP_HEADROOM_S = 1.5
+SANDBOX_DOWNLOAD_TIMEOUT_S = 15.0
+SANDBOX_OUTPUT_BUDGET_S = 15.0
+SANDBOX_HTTP_GRACE_S = 5.0
+SANDBOX_MIN_OP_S = 0.1
+
+
+def _now() -> float:
+    return time.monotonic()
+
+
+def _deadline_left(deadline: float) -> float:
+    return deadline - _now()
+
+
+def _exec_budget(deadline: float, configured_timeout_s: int) -> tuple[int, float] | None:
+    remaining = _deadline_left(deadline)
+    if remaining <= SANDBOX_MIN_OP_S:
+        return None
+    body_timeout = max(1, min(configured_timeout_s, int(remaining)))
+    http_timeout = max(0.1, min(float(body_timeout) + SANDBOX_HTTP_GRACE_S, remaining))
+    return body_timeout, http_timeout
+
+
+def _format_media_progress(
+    outbound_media: list[OutboundItem],
+    output_files: list[str],
+    missing_files: list[str],
+    not_attempted_files: list[str],
+    *,
+    stage: str = "",
+    requested_total: int | None = None,
+) -> tuple[str, int, int, list[str], bool]:
+    sent_count = len(outbound_media)
+    requested_count = (
+        requested_total
+        if requested_total is not None
+        else len(output_files)
+        if output_files
+        else sent_count + len(missing_files) + len(not_attempted_files)
+    )
+    remaining = list(dict.fromkeys([*missing_files, *not_attempted_files]))
+    all_requested_images = bool(output_files) and all(
+        Path(_validate_rel_workspace_path(p) or str(p)).suffix.lower() in ALLOWED_IMAGE_EXTS
+        for p in output_files
+    )
+    images_only = all_requested_images or (
+        not output_files
+        and bool(outbound_media)
+        and all(it.kind == "image" for it in outbound_media)
+    )
+    unit = "张" if images_only else "个"
+    prefix = f"沙箱在{stage}阶段超出本轮时间预算：" if stage else ""
+    if remaining:
+        msg = (
+            f"{prefix}已发出 {sent_count} {unit}，另有 {len(remaining)} {unit}未取回/尚未尝试："
+            f"{'、'.join(remaining)}（共请求 {requested_count} {unit}）。"
+        )
+    else:
+        msg = (
+            f"{prefix}已发出 {sent_count} {unit}，另有 "
+            f"{max(0, requested_count - sent_count)} {unit}未取回/尚未尝试"
+            f"（共请求 {requested_count} {unit}）。"
+        )
+    partial = bool(sent_count > 0 and (remaining or requested_count > sent_count))
+    return msg, sent_count, requested_count, remaining, partial
+
 
 def _truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
     raw = text.strip()
@@ -121,12 +189,13 @@ def _create_sandbox(
     token: str,
     profile: str,
     ttl_s: int,
+    timeout_s: float = 30.0,
 ) -> str:
     resp = client.post(
         f"{base_url}/v1/sandboxes",
         headers=_bay_headers(token),
         json={"profile": profile, "ttl": ttl_s},
-        timeout=30.0,
+        timeout=max(0.1, float(timeout_s)),
     )
     resp.raise_for_status()
     payload = resp.json()
@@ -142,12 +211,13 @@ def _delete_sandbox_best_effort(
     base_url: str,
     token: str,
     sandbox_id: str,
+    timeout_s: float = 10.0,
 ) -> None:
     try:
         client.delete(
             f"{base_url}/v1/sandboxes/{sandbox_id}",
             headers=_bay_headers(token),
-            timeout=10.0,
+            timeout=max(0.1, float(timeout_s)),
         )
     except Exception:
         pass
@@ -178,6 +248,7 @@ def _upload_input_media(
     token: str,
     sandbox_id: str,
     local_path: Path,
+    timeout_s: float = 20.0,
 ) -> str:
     ext = local_path.suffix.lower()
     if ext not in ALLOWED_IMAGE_EXTS:
@@ -189,7 +260,7 @@ def _upload_input_media(
             headers=_bay_headers(token),
             data={"path": target_rel},
             files={"file": (target_rel, fh, "application/octet-stream")},
-            timeout=20.0,
+            timeout=max(0.1, float(timeout_s)),
         )
     resp.raise_for_status()
     return f"/workspace/{target_rel}"
@@ -238,7 +309,11 @@ def _save_file_bytes(media_dir: Path, raw: bytes, original_name: str) -> Outboun
     )
 
 
-def _extract_ipython_images(payload: dict[str, Any], media_dir: Path) -> list[OutboundItem]:
+def _extract_ipython_images(
+    payload: dict[str, Any],
+    media_dir: Path,
+    overflow_names: list[str] | None = None,
+) -> list[OutboundItem]:
     items: list[OutboundItem] = []
     data = payload.get("data")
     if not isinstance(data, dict):
@@ -252,8 +327,12 @@ def _extract_ipython_images(payload: dict[str, Any], media_dir: Path) -> list[Ou
     if not isinstance(raw_images, list):
         return items
 
-    for entry in raw_images:
+    for idx, entry in enumerate(raw_images):
         if len(items) >= MAX_IMAGES:
+            if overflow_names is not None:
+                overflow_names.extend(
+                    f"inline_image_{j + 1}.png" for j in range(idx, len(raw_images))
+                )
             break
         b64_str = ""
         ext = ".png"
@@ -314,14 +393,17 @@ def _download_output_artifacts(
     output_files: list[str],
     media_dir: Path,
     existing_image_count: int,
-) -> tuple[list[OutboundItem], list[str], list[str]]:
+    deadline_monotonic: float | None = None,
+) -> tuple[list[OutboundItem], list[str], list[str], list[str], bool]:
     items: list[OutboundItem] = []
     rejected: list[str] = []
     missing: list[str] = []
+    not_attempted: list[str] = []
+    timed_out = False
     img_count = existing_image_count
     file_count = 0
     video_count = 0
-    for raw_path in output_files:
+    for idx, raw_path in enumerate(output_files):
         rel = _validate_rel_workspace_path(raw_path)
         if not rel:
             rejected.append(str(raw_path).strip())
@@ -334,20 +416,31 @@ def _download_output_artifacts(
             rejected.append(Path(rel).name)
             continue
         if is_img and img_count >= MAX_IMAGES:
-            missing.append(rel)
+            not_attempted.append(rel)
             continue
         if is_vid and video_count >= MAX_VIDEOS:
-            missing.append(rel)
+            not_attempted.append(rel)
             continue
         if is_file and file_count >= MAX_FILES:
-            missing.append(rel)
+            not_attempted.append(rel)
             continue
+        if deadline_monotonic is not None:
+            remaining = _deadline_left(deadline_monotonic)
+            if remaining <= SANDBOX_MIN_OP_S:
+                timed_out = True
+                for rest in output_files[idx:]:
+                    rest_rel = _validate_rel_workspace_path(rest)
+                    not_attempted.append(rest_rel or str(rest).strip())
+                break
+            dl_timeout = max(0.1, min(SANDBOX_DOWNLOAD_TIMEOUT_S, remaining))
+        else:
+            dl_timeout = SANDBOX_DOWNLOAD_TIMEOUT_S
         try:
             resp = client.get(
                 f"{base_url}/v1/sandboxes/{sandbox_id}/filesystem/download",
                 headers=_bay_headers(token),
                 params={"path": rel},
-                timeout=30.0,
+                timeout=dl_timeout,
             )
             if resp.status_code != 200:
                 missing.append(rel)
@@ -369,10 +462,17 @@ def _download_output_artifacts(
                 missing.append(rel)
             else:
                 items.append(item)
+        except httpx.TimeoutException:
+            missing.append(rel)
+            timed_out = True
+            for rest in output_files[idx + 1:]:
+                rest_rel = _validate_rel_workspace_path(rest)
+                not_attempted.append(rest_rel or str(rest).strip())
+            break
         except Exception:
             missing.append(rel)
             continue
-    return items, rejected, missing
+    return items, rejected, missing, not_attempted, timed_out
 
 
 def _exec_once(
@@ -384,9 +484,14 @@ def _exec_once(
     language: str,
     code: str,
     timeout_s: int,
+    http_timeout_s: float | None = None,
 ) -> httpx.Response:
     headers = _bay_headers(token)
-    http_timeout = float(timeout_s) + 15.0
+    http_timeout = (
+        max(0.1, float(http_timeout_s))
+        if http_timeout_s is not None
+        else float(timeout_s) + SANDBOX_HTTP_GRACE_S
+    )
 
     if language == "python":
         return client.post(
@@ -402,7 +507,7 @@ def _exec_once(
             f"{base_url}/v1/sandboxes/{sandbox_id}/filesystem/files",
             headers=headers,
             json={"path": script_name, "content": code},
-            timeout=15.0,
+            timeout=max(0.1, min(15.0, http_timeout)),
         )
         if write_resp.status_code in (404, 409):
             return write_resp
@@ -491,18 +596,111 @@ def _h_run_code(
     ttl_s = max(60, int(cfg.sandbox_ttl_s))
     scope_id = ctx.scope.scope_id
 
+    call_start = _now()
+    turn_deadline = float(getattr(ctx, "deadline_monotonic", 0.0) or 0.0)
+    own_deadline = call_start + float(max_timeout) + SANDBOX_OUTPUT_BUDGET_S
+    overall_deadline = (
+        min(own_deadline, turn_deadline - SANDBOX_LOOP_HEADROOM_S)
+        if turn_deadline > 0
+        else own_deadline
+    )
+
+    outbound_media: list[OutboundItem] = []
+    rejected_files: list[str] = []
+    missing_files: list[str] = []
+    not_attempted_files: list[str] = []
+    output_items: list[OutboundItem] = []
+    timed_out = False
+
+    def _timeout_result(stage: str) -> ToolResult:
+        if output_files and not outbound_media and not missing_files and not not_attempted_files:
+            not_attempted_files.extend(output_files)
+        if not output_files and not outbound_media and not missing_files and not not_attempted_files:
+            msg = f"沙箱执行超时（超过 {timeout_s} 秒），请简化代码或减少循环次数。"
+            return ToolResult(
+                ok=False,
+                data={
+                    "language": language,
+                    "success": False,
+                    "degraded": True,
+                    "partial": False,
+                    "timed_out": True,
+                    "timeout_stage": stage,
+                    "missing_files": [],
+                    "not_attempted_files": [],
+                    "remaining_files": [],
+                    "rejected_files": rejected_files,
+                    "requested_output_files": [],
+                    "requested_count": 0,
+                    "sent_count": 0,
+                    "image_count": 0,
+                    "file_count": 0,
+                },
+                display_text=msg,
+                llm_summary=msg,
+                error="sandbox_timeout",
+                outbound_media=(),
+            )
+        requested_total = len(output_files) + len(outbound_media)
+        msg, sent_count, requested_count, remaining, partial = _format_media_progress(
+            outbound_media,
+            output_files,
+            missing_files,
+            not_attempted_files,
+            stage=stage,
+            requested_total=requested_total,
+        )
+        return ToolResult(
+            ok=False,
+            data={
+                "language": language,
+                "success": False,
+                "degraded": True,
+                "partial": partial,
+                "timed_out": True,
+                "timeout_stage": stage,
+                "missing_files": missing_files,
+                "not_attempted_files": not_attempted_files,
+                "remaining_files": remaining,
+                "rejected_files": rejected_files,
+                "requested_output_files": output_files,
+                "requested_count": requested_count,
+                "sent_count": sent_count,
+                "image_count": sum(1 for it in outbound_media if it.kind == "image"),
+                "file_count": sum(1 for it in outbound_media if it.kind == "file"),
+            },
+            display_text=msg,
+            llm_summary=msg,
+            error="sandbox_timeout",
+            outbound_media=tuple(outbound_media),
+        )
+
+    if _deadline_left(overall_deadline) <= SANDBOX_MIN_OP_S:
+        return _timeout_result("执行")
+
     own_client = http_client is None
     client = http_client or httpx.Client()
     try:
         if reset:
             old_id = _SANDBOX_POOL.clear(scope_id)
             if old_id:
-                _delete_sandbox_best_effort(client, base_url=base_url, token=token, sandbox_id=old_id)
+                _delete_sandbox_best_effort(
+                    client,
+                    base_url=base_url,
+                    token=token,
+                    sandbox_id=old_id,
+                    timeout_s=min(10.0, max(0.1, _deadline_left(overall_deadline))),
+                )
 
         sandbox_id = _SANDBOX_POOL.get(scope_id)
         if not sandbox_id:
             sandbox_id = _create_sandbox(
-                client, base_url=base_url, token=token, profile=profile, ttl_s=ttl_s
+                client,
+                base_url=base_url,
+                token=token,
+                profile=profile,
+                ttl_s=ttl_s,
+                timeout_s=min(30.0, max(0.1, _deadline_left(overall_deadline))),
             )
             _SANDBOX_POOL.set(scope_id, sandbox_id, ttl_s)
 
@@ -515,12 +713,20 @@ def _h_run_code(
                     token=token,
                     sandbox_id=sandbox_id,
                     local_path=local_input_path,
+                    timeout_s=min(20.0, max(0.1, _deadline_left(overall_deadline))),
                 )
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code in (404, 409):
                     _SANDBOX_POOL.clear(scope_id)
+                    if _deadline_left(overall_deadline) <= SANDBOX_MIN_OP_S:
+                        return _timeout_result("上传")
                     sandbox_id = _create_sandbox(
-                        client, base_url=base_url, token=token, profile=profile, ttl_s=ttl_s
+                        client,
+                        base_url=base_url,
+                        token=token,
+                        profile=profile,
+                        ttl_s=ttl_s,
+                        timeout_s=min(30.0, max(0.1, _deadline_left(overall_deadline))),
                     )
                     _SANDBOX_POOL.set(scope_id, sandbox_id, ttl_s)
                     uploaded_ws_path = _upload_input_media(
@@ -529,10 +735,15 @@ def _h_run_code(
                         token=token,
                         sandbox_id=sandbox_id,
                         local_path=local_input_path,
+                        timeout_s=min(20.0, max(0.1, _deadline_left(overall_deadline))),
                     )
                 else:
                     raise
 
+        exec_pair = _exec_budget(overall_deadline, timeout_s)
+        if exec_pair is None:
+            return _timeout_result("执行")
+        exec_timeout_s, exec_http_timeout = exec_pair
         resp = _exec_once(
             client,
             base_url=base_url,
@@ -540,13 +751,21 @@ def _h_run_code(
             sandbox_id=sandbox_id,
             language=language,
             code=code,
-            timeout_s=timeout_s,
+            timeout_s=exec_timeout_s,
+            http_timeout_s=exec_http_timeout,
         )
         # Transparently recreate once if the cached sandbox expired or was GC'd
         if resp.status_code in (404, 409):
             _SANDBOX_POOL.clear(scope_id)
+            if _deadline_left(overall_deadline) <= SANDBOX_MIN_OP_S:
+                return _timeout_result("执行")
             sandbox_id = _create_sandbox(
-                client, base_url=base_url, token=token, profile=profile, ttl_s=ttl_s
+                client,
+                base_url=base_url,
+                token=token,
+                profile=profile,
+                ttl_s=ttl_s,
+                timeout_s=min(30.0, max(0.1, _deadline_left(overall_deadline))),
             )
             _SANDBOX_POOL.set(scope_id, sandbox_id, ttl_s)
             if local_input_path is not None:
@@ -556,7 +775,12 @@ def _h_run_code(
                     token=token,
                     sandbox_id=sandbox_id,
                     local_path=local_input_path,
+                    timeout_s=min(20.0, max(0.1, _deadline_left(overall_deadline))),
                 )
+            exec_pair = _exec_budget(overall_deadline, timeout_s)
+            if exec_pair is None:
+                return _timeout_result("执行")
+            exec_timeout_s, exec_http_timeout = exec_pair
             resp = _exec_once(
                 client,
                 base_url=base_url,
@@ -564,7 +788,8 @@ def _h_run_code(
                 sandbox_id=sandbox_id,
                 language=language,
                 code=code,
-                timeout_s=timeout_s,
+                timeout_s=exec_timeout_s,
+                http_timeout_s=exec_http_timeout,
             )
 
         resp.raise_for_status()
@@ -576,14 +801,21 @@ def _h_run_code(
         exit_code = payload.get("exit_code")
         exec_ms = payload.get("execution_time_ms")
 
-        outbound_media: list[OutboundItem] = []
-        rejected_files: list[str] = []
-        missing_files: list[str] = []
-        output_items: list[OutboundItem] = []
+        inline_overflow: list[str] = []
         if language == "python":
-            outbound_media.extend(_extract_ipython_images(payload, cfg.media_dir))
+            outbound_media.extend(
+                _extract_ipython_images(payload, cfg.media_dir, inline_overflow)
+            )
+        inline_artifact_count = len(outbound_media)
+        requested_total = len(output_files) + inline_artifact_count + len(inline_overflow)
         if output_files:
-            extra_items, rejected_files, missing_files = _download_output_artifacts(
+            (
+                extra_items,
+                rejected_files,
+                missing_files,
+                download_not_attempted,
+                timed_out,
+            ) = _download_output_artifacts(
                 client,
                 base_url=base_url,
                 token=token,
@@ -591,9 +823,13 @@ def _h_run_code(
                 output_files=output_files,
                 media_dir=cfg.media_dir,
                 existing_image_count=len(outbound_media),
+                deadline_monotonic=overall_deadline,
             )
+            not_attempted_files = [*inline_overflow, *download_not_attempted]
             output_items.extend(extra_items)
             outbound_media.extend(extra_items)
+        else:
+            not_attempted_files = inline_overflow
 
         img_items = [it for it in outbound_media if it.kind == "image"]
         file_items = [it for it in outbound_media if it.kind == "file"]
@@ -608,7 +844,22 @@ def _h_run_code(
             and not output_items
             and bool(missing_files or rejected_files)
         )
-        degraded_artifacts = bool(missing_files or outputs_unavailable or inline_image_missing)
+        degraded_artifacts = bool(
+            missing_files
+            or not_attempted_files
+            or outputs_unavailable
+            or inline_image_missing
+            or timed_out
+        )
+        progress_msg, sent_count, requested_count, remaining_files, partial = (
+            _format_media_progress(
+                outbound_media,
+                output_files,
+                missing_files,
+                not_attempted_files,
+                requested_total=requested_total,
+            )
+        )
 
         out_text = _truncate(raw_output)
         err_text = _truncate(raw_error, limit=1800)
@@ -620,45 +871,59 @@ def _h_run_code(
             parts.append(f"输出：\n{out_text}")
         if err_text:
             parts.append(f"错误：\n{err_text}")
-        if img_items:
-            if degraded_artifacts:
+        if timed_out or not_attempted_files:
+            parts.append(progress_msg)
+            if not_attempted_files and not timed_out:
                 parts.append(
-                    f"实际仅返回 {len(img_items)} 张图片并附带发送，但仍缺失或未产出请求的图片。"
+                    f"单次最多回传 {MAX_IMAGES} 张图片 / {MAX_FILES} 个文件 / {MAX_VIDEOS} 个视频；"
+                    "剩余项可下次继续补发。"
                 )
-            else:
-                parts.append(f"已生成 {len(img_items)} 张图片并自动附带发送到聊天中。")
-        if file_items:
-            names = "、".join(it.media_file for it in file_items)
-            if degraded_artifacts:
+            if rejected_files:
+                parts.append(f"以下输出文件因安全后缀或路径限制未发送：{', '.join(rejected_files)}")
+        else:
+            if img_items:
+                if degraded_artifacts:
+                    parts.append(
+                        f"实际仅返回 {len(img_items)} 张图片并附带发送，但仍缺失或未产出请求的图片。"
+                    )
+                else:
+                    parts.append(f"已生成 {len(img_items)} 张图片并自动附带发送到聊天中。")
+            if file_items:
+                names = "、".join(it.media_file for it in file_items)
+                if degraded_artifacts:
+                    parts.append(
+                        f"实际仅返回 {len(file_items)} 个文件（{names}），但仍缺失或未产出请求的产物。"
+                    )
+                else:
+                    parts.append(
+                        f"已生成 {len(file_items)} 个文件（{names}）并自动作为附件发送到聊天中。"
+                    )
+            if missing_files:
+                parts.append(f"未生成或未取回请求的输出文件：{'、'.join(missing_files)}。")
+                if not outbound_media:
+                    parts.append("本次没有可发送的图片/文件产物，无法生成或未产出图片，请如实说明。")
+            if inline_image_missing:
                 parts.append(
-                    f"实际仅返回 {len(file_items)} 个文件（{names}），但仍缺失或未产出请求的产物。"
+                    "未生成或未返回任何图片：代码执行成功但未产出内联图片，无法生成图片，请如实说明。"
                 )
-            else:
+            if outputs_unavailable and not missing_files:
                 parts.append(
-                    f"已生成 {len(file_items)} 个文件（{names}）并自动作为附件发送到聊天中。"
+                    "请求的输出文件均未生成或未能发送，本次没有可发送的图片/文件产物，无法生成或未产出图片，请如实说明。"
                 )
-        if missing_files:
-            parts.append(f"未生成或未取回请求的输出文件：{'、'.join(missing_files)}。")
-            if not outbound_media:
-                parts.append("本次没有可发送的图片/文件产物，无法生成或未产出图片，请如实说明。")
-        if inline_image_missing:
-            parts.append(
-                "未生成或未返回任何图片：代码执行成功但未产出内联图片，无法生成图片，请如实说明。"
-            )
-        if outputs_unavailable and not missing_files:
-            parts.append(
-                "请求的输出文件均未生成或未能发送，本次没有可发送的图片/文件产物，无法生成或未产出图片，请如实说明。"
-            )
-        if rejected_files:
-            parts.append(f"以下输出文件因安全后缀或路径限制未发送：{', '.join(rejected_files)}")
+            if rejected_files:
+                parts.append(f"以下输出文件因安全后缀或路径限制未发送：{', '.join(rejected_files)}")
         if not parts:
             parts.append("执行完成（无标准输出）。" if success else "执行失败（无错误详情）。")
 
         ok = success and not degraded_artifacts
         if not success:
             error_code = err_text or "sandbox_execution_failed"
+        elif timed_out:
+            error_code = "sandbox_timeout"
         elif missing_files or inline_image_missing:
             error_code = "output_artifacts_missing"
+        elif not_attempted_files:
+            error_code = "output_artifacts_incomplete"
         elif outputs_unavailable:
             error_code = "output_artifacts_rejected"
         else:
@@ -674,9 +939,15 @@ def _h_run_code(
                 "output": out_text,
                 "error": err_text,
                 "degraded": degraded_artifacts,
+                "partial": partial,
+                "timed_out": timed_out,
                 "missing_files": missing_files,
+                "not_attempted_files": not_attempted_files,
+                "remaining_files": remaining_files,
                 "rejected_files": rejected_files,
                 "requested_output_files": output_files,
+                "requested_count": requested_count,
+                "sent_count": sent_count,
                 "inline_image_missing": inline_image_missing,
                 "image_count": len(img_items),
                 "file_count": len(file_items),
@@ -687,11 +958,7 @@ def _h_run_code(
             outbound_media=tuple(outbound_media),
         )
     except httpx.TimeoutException:
-        return ToolResult(
-            ok=False,
-            display_text=f"沙箱执行超时（超过 {timeout_s} 秒），请简化代码或减少循环次数。",
-            error="sandbox_timeout",
-        )
+        return _timeout_result("执行")
     except httpx.HTTPStatusError as exc:
         return ToolResult(
             ok=False,
