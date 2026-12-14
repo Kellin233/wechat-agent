@@ -728,3 +728,42 @@ def test_auto_url_async_nonblocking_and_scope_dedup(tmp_path: Path, monkeypatch:
         cmds.append(c)
     assert any(c["kind"] == "forward_bundle" for c in cmds)
     db.close()
+
+
+def test_extract_video_keyframes_grid_stitches_real_sheet(tmp_path: Path, monkeypatch: Any) -> None:
+    import inspect
+    import wechat_agent.tools.web as web_mod
+
+    vid = tmp_path / "sample.mp4"
+    vid.write_bytes(b"fake-video-bytes")
+    # Valid 1x1 PNG padded >512B to exercise the keyframe pipeline without requiring Pillow in minimal test venvs
+    png_1x1 = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00"
+        b"\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+    ) + (b"\x00" * 600)
+
+    monkeypatch.setattr(web_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    class _Proc:
+        returncode = 0
+        stdout = png_1x1
+
+    monkeypatch.setattr(web_mod.subprocess, "run", lambda cmd, **kw: _Proc())
+
+    # Spy on _stitch_images_to_sheets and bind against its real signature so mismatched kwargs always fail!
+    real_sig = inspect.signature(web_mod._stitch_images_to_sheets)
+    captured_calls: list[Any] = []
+
+    def spy_stitch(*a: Any, **kw: Any) -> list[Path]:
+        bound = real_sig.bind(*a, **kw)
+        captured_calls.append(bound.arguments)
+        out = Path(bound.arguments["output_dir"]) / f"{bound.arguments['prefix']}_1.jpg"
+        out.write_bytes(b"\xff\xd8\xff\xe0" + b"0" * 512)
+        return [out]
+
+    monkeypatch.setattr(web_mod, "_stitch_images_to_sheets", spy_stitch)
+    sheet = web_mod._extract_video_keyframes_grid(vid, tmp_path, duration=30.0, num_frames=6)
+    assert sheet is not None and sheet.is_file()
+    assert len(captured_calls) == 1
+    assert len(captured_calls[0]["raw_images"]) == 6

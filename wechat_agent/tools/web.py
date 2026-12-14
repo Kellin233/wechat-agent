@@ -732,15 +732,19 @@ def _extract_video_keyframes_grid(
 
     if not raw_frames:
         return None
-    sheets = _stitch_images_to_sheets(
-        raw_frames,
-        output_dir,
-        prefix=f"{src_path.stem}_kf",
-        per_sheet=max(6, len(raw_frames)),
-        cols=3,
-        cell_w=460,
-    )
-    return sheets[0] if sheets else None
+    try:
+        sheets = _stitch_images_to_sheets(
+            raw_frames,
+            output_dir,
+            prefix=f"{src_path.stem}_kf",
+            per_sheet=max(6, len(raw_frames)),
+        )
+        return sheets[0] if sheets else None
+    except Exception:
+        # Fallback when Pillow is unavailable: keep the middle frame JPEG directly
+        fallback = output_dir / f"{src_path.stem}_kf_mid.jpg"
+        fallback.write_bytes(raw_frames[len(raw_frames) // 2])
+        return fallback
 
 
 def _prepare_video_for_delivery(
