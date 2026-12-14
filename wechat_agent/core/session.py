@@ -21,6 +21,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
@@ -88,7 +89,12 @@ from wechat_agent.tools.stickers import (
     record_sticker_usage,
     resolve_sticker_selection,
 )
-from wechat_agent.tools.web import build_auto_url_reply, extract_urls, save_last_share
+from wechat_agent.tools.web import (
+    build_auto_url_reply,
+    canonicalize_social_url,
+    extract_urls,
+    save_last_share,
+)
 from wechat_agent.types import Actor, InboundEvent, MediaAttachment, OutboundItem, Scope
 
 
@@ -293,6 +299,8 @@ class SessionRuntime:
         self._ambient_since_probe: dict[str, int] = {}
         # Per-scope recent group image attachments (bridges WeChat split "send image" -> "@bot ask" turns)
         self._recent_group_images: dict[str, deque[tuple[float, str, str, MediaAttachment]]] = {}
+        self._recent_scope_urls: dict[tuple[str, str], float] = {}
+        self._url_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="auto-url")
         self._rng = random.Random()
         # Unified empty-@ debounce, burst coalescing, and prompt/output deduplication
         self.coalescer = TurnCoalescer(
@@ -989,6 +997,112 @@ class SessionRuntime:
                 name="orphan-replay",
             ).start()
         return len(replays)
+
+    def _execute_auto_url_task(
+        self,
+        *,
+        scope: Scope,
+        persona: str,
+        event: InboundEvent,
+        task_id: str,
+        auto_url: str,
+        url_key: str,
+        clean_text: str,
+    ) -> ProcessOutcome:
+        """Fetch/parse/compress an auto-URL link and enqueue outbound reply (safe off the scope lock)."""
+        try:
+            summary_text, media_items, share_rec = build_auto_url_reply(
+                provider=self.provider,
+                url=auto_url,
+                media_dir=self.config.media_dir,
+                fallback_text=clean_text,
+                max_video_bytes=max(0, int(self.config.max_video_mb)) * 1024 * 1024,
+                video_target_bytes=max(0, int(self.config.video_target_mb)) * 1024 * 1024,
+                max_video_duration_s=max(0, int(self.config.video_max_duration_s)),
+                bilibili_max_duration_s=max(0, int(self.config.bilibili_video_max_duration_s)),
+                cache_ttl_s=max(0.0, float(self.config.url_cache_ttl_s)),
+            )
+            if not summary_text and not media_items:
+                with self.db.transaction() as conn:
+                    conn.execute(
+                        "UPDATE inbox_tasks SET status = 'done', error = 'auto_url_unreadable_skipped', updated_at = ? WHERE task_id = ?",
+                        (time.time(), task_id),
+                    )
+                return ProcessOutcome(
+                    accepted=True,
+                    ambient_only=True,
+                    reason="auto_url_unreadable_skipped",
+                )
+            if share_rec is not None:
+                save_last_share(self.db, scope.scope_id, share_rec)
+            if (
+                scope.scope_type == "group"
+                and self.config.link_merge_forward
+                and media_items
+            ):
+                bundle_payload: dict[str, Any] = {
+                    "text": summary_text,
+                    "items": [
+                        {
+                            "kind": it.kind,
+                            "mediaUrl": it.media_url,
+                            "mediaFile": it.media_file,
+                        }
+                        for it in media_items
+                        if it.media_url
+                    ],
+                }
+                if self.config.link_merge_forward_staging_chat:
+                    bundle_payload["stagingChat"] = self.config.link_merge_forward_staging_chat
+                items_to_send: tuple[OutboundItem, ...] = (
+                    OutboundItem(
+                        kind="forward_bundle",
+                        text=json.dumps(bundle_payload, ensure_ascii=False),
+                    ),
+                )
+            else:
+                items_to_send = (
+                    ((OutboundItem(kind="text", text=summary_text),) if summary_text else ())
+                    + media_items
+                )
+            with self.db.transaction() as conn:
+                out_ids = self._enqueue_outbound_in_tx(
+                    conn,
+                    conversation_id=scope.conversation_id,
+                    items=items_to_send,
+                )
+                self._record_bot_silver_in_tx(
+                    conn,
+                    scope=scope,
+                    event_id=event.event_id,
+                    persona=persona,
+                    text=summary_text,
+                    outbound_ids=out_ids,
+                    outbound_items=items_to_send,
+                    account_id=event.account_id,
+                )
+                conn.execute(
+                    "UPDATE inbox_tasks SET status = 'done', updated_at = ? WHERE task_id = ?",
+                    (time.time(), task_id),
+                )
+            with self._rate_lock:
+                self._recent_scope_urls[(scope.scope_id, url_key)] = time.time()
+            self._notify_outbound()
+            return ProcessOutcome(
+                accepted=True,
+                reply_text=summary_text,
+                outbound_ids=tuple(out_ids),
+                reason="auto_url_summary",
+            )
+        except Exception as exc:
+            with self._rate_lock:
+                self._recent_scope_urls.pop((scope.scope_id, url_key), None)
+            with self.db.transaction() as conn:
+                conn.execute(
+                    "UPDATE inbox_tasks SET status = 'dropped', error = ?, updated_at = ? WHERE task_id = ?",
+                    (str(exc)[:200], time.time(), task_id),
+                )
+            return ProcessOutcome(accepted=True, ambient_only=True, reason="auto_url_skipped")
 
     def handle_event(self, event: InboundEvent) -> ProcessOutcome:
         """Process one inbound event synchronously (safe to run inside worker or directly in CLI/tests)."""
@@ -1698,96 +1812,79 @@ class SessionRuntime:
                     return ProcessOutcome(accepted=True, rate_limited=True, reason=rl_reason)
 
             # Auto-URL parser on group links / share cards when enabled:
-            # Mode A (Xiaohongshu/Bilibili): original text + stitched HD images + cache for on-demand Mode B summary
+            # Mode A (Xiaohongshu/Bilibili/X): original text + HD images / compressed video + cache for follow-up Vision Q&A
             # General URLs / GitHub: concise summary
             if auto_url is not None:
-                try:
-                    summary_text, media_items, share_rec = build_auto_url_reply(
-                        provider=self.provider,
-                        url=auto_url,
-                        media_dir=self.config.media_dir,
-                        fallback_text=clean_text,
-                        max_video_bytes=max(0, int(self.config.max_video_mb)) * 1024 * 1024,
-                        video_target_bytes=max(0, int(self.config.video_target_mb)) * 1024 * 1024,
-                        bilibili_max_duration_s=max(0, int(self.config.bilibili_video_max_duration_s)),
-                    )
-                    if not summary_text and not media_items:
-                        with self.db.transaction() as conn:
-                            conn.execute(
-                                "UPDATE inbox_tasks SET status = 'done', error = 'auto_url_unreadable_skipped', updated_at = ? WHERE task_id = ?",
-                                (time.time(), task_id),
-                            )
-                        return ProcessOutcome(
-                            accepted=True,
-                            ambient_only=True,
-                            reason="auto_url_unreadable_skipped",
-                        )
-                    if share_rec is not None:
-                        save_last_share(self.db, scope.scope_id, share_rec)
-                    if (
-                        scope.scope_type == "group"
-                        and self.config.link_merge_forward
-                        and media_items
-                    ):
-                        bundle_payload: dict[str, Any] = {
-                            "text": summary_text,
-                            "items": [
-                                {
-                                    "kind": it.kind,
-                                    "mediaUrl": it.media_url,
-                                    "mediaFile": it.media_file,
-                                }
-                                for it in media_items
-                                if it.media_url
-                            ],
-                        }
-                        if self.config.link_merge_forward_staging_chat:
-                            bundle_payload["stagingChat"] = self.config.link_merge_forward_staging_chat
-                        items_to_send: tuple[OutboundItem, ...] = (
-                            OutboundItem(
-                                kind="forward_bundle",
-                                text=json.dumps(bundle_payload, ensure_ascii=False),
-                            ),
-                        )
+                url_key = canonicalize_social_url(auto_url) or auto_url
+                now_u = time.time()
+                dedup_window_s = 120.0
+                with self._rate_lock:
+                    # Prune stale dedup entries
+                    stale_keys = [
+                        k for k, ts in self._recent_scope_urls.items() if (now_u - ts) > dedup_window_s
+                    ]
+                    for sk in stale_keys:
+                        self._recent_scope_urls.pop(sk, None)
+                    prev_ts = self._recent_scope_urls.get((scope.scope_id, url_key))
+                    if prev_ts is not None and (now_u - prev_ts) <= dedup_window_s:
+                        dup_url = True
                     else:
-                        items_to_send = (
-                            ((OutboundItem(kind="text", text=summary_text),) if summary_text else ())
-                            + media_items
-                        )
+                        self._recent_scope_urls[(scope.scope_id, url_key)] = now_u
+                        dup_url = False
+
+                if dup_url:
                     with self.db.transaction() as conn:
-                        out_ids = self._enqueue_outbound_in_tx(
-                            conn,
-                            conversation_id=scope.conversation_id,
-                            items=items_to_send,
-                        )
-                        self._record_bot_silver_in_tx(
-                            conn,
-                            scope=scope,
-                            event_id=event.event_id,
-                            persona=persona,
-                            text=summary_text,
-                            outbound_ids=out_ids,
-                            outbound_items=items_to_send,
-                            account_id=event.account_id,
-                        )
                         conn.execute(
-                            "UPDATE inbox_tasks SET status = 'done', updated_at = ? WHERE task_id = ?",
+                            "UPDATE inbox_tasks SET status = 'done', error = 'auto_url_duplicate_skipped', updated_at = ? WHERE task_id = ?",
                             (time.time(), task_id),
                         )
-                    self._notify_outbound()
                     return ProcessOutcome(
                         accepted=True,
-                        reply_text=summary_text,
-                        outbound_ids=tuple(out_ids),
-                        reason="auto_url_summary",
+                        ambient_only=True,
+                        reason="auto_url_duplicate_skipped",
                     )
-                except Exception as exc:
+
+                if self.config.auto_url_async:
                     with self.db.transaction() as conn:
                         conn.execute(
-                            "UPDATE inbox_tasks SET status = 'dropped', error = ?, updated_at = ? WHERE task_id = ?",
-                            (str(exc)[:200], time.time(), task_id),
+                            "UPDATE inbox_tasks SET status = 'running', updated_at = ? WHERE task_id = ?",
+                            (time.time(), task_id),
                         )
-                    return ProcessOutcome(accepted=True, ambient_only=True, reason="auto_url_skipped")
+                    with self._inflight_cond:
+                        self._inflight_count += 1
+
+                    def _bg_auto_url() -> None:
+                        try:
+                            self._execute_auto_url_task(
+                                scope=scope,
+                                persona=persona,
+                                event=event,
+                                task_id=task_id,
+                                auto_url=auto_url,
+                                url_key=url_key,
+                                clean_text=clean_text,
+                            )
+                        finally:
+                            with self._inflight_cond:
+                                self._inflight_count = max(0, self._inflight_count - 1)
+                                if self._inflight_count == 0:
+                                    self._inflight_cond.notify_all()
+
+                    self._url_executor.submit(_bg_auto_url)
+                    return ProcessOutcome(
+                        accepted=True,
+                        reason="auto_url_async_dispatched",
+                    )
+
+                return self._execute_auto_url_task(
+                    scope=scope,
+                    persona=persona,
+                    event=event,
+                    task_id=task_id,
+                    auto_url=auto_url,
+                    url_key=url_key,
+                    clean_text=clean_text,
+                )
 
             # In-chat sticker upload capture in DM when admin armed `/存表情 <tag>`
             if scope.scope_type == "dm" and actor.is_admin and event.media:
@@ -2689,7 +2786,7 @@ class SessionRuntime:
                 return None
             row_kind = str(row["kind"] or "")
             lease_s = (
-                max(float(self.config.command_lease_s), 120.0)
+                max(float(self.config.command_lease_s), 210.0)
                 if row_kind in ("video", "forward_bundle")
                 else float(self.config.command_lease_s)
             )

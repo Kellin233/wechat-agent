@@ -449,8 +449,9 @@ def merge_forward_via_staging(
     if staging_conv_id:
         settle_s = max(5.0, min(14.0, 1.0 * expected_msgs))
         if vids:
-            settle_s = max(settle_s, min(95.0, 45.0 * len(vids)))
-        settle_deadline = time.time() + settle_s
+            settle_s = max(settle_s, min(150.0, 90.0 * len(vids)))
+        settle_t0 = time.time()
+        settle_deadline = settle_t0 + settle_s
         vids_uploaded_ok = not bool(vids)
         while time.time() < settle_deadline:
             try:
@@ -487,6 +488,10 @@ def merge_forward_via_staging(
                                 done_vids += 1
                         if done_vids >= len(vids):
                             vids_uploaded_ok = True
+                            print(
+                                f"[outbound:staging-video-ready] count={len(vids)} elapsed={time.time() - settle_t0:.1f}s",
+                                flush=True,
+                            )
                             break
             except Exception:
                 break
@@ -1460,12 +1465,12 @@ def main() -> None:
         th.join(timeout=timeout_s)
         if th.is_alive():
             # wechatauto blocks up to 60-120s waiting for user to click a photo when AES key is absent
-            img_key_backoff_until["ts"] = time.time() + 180.0
-            print("[inbound:img-timeout]", local_id, f"exceeded {timeout_s}s (backing off 180s)", flush=True)
+            img_key_backoff_until["ts"] = time.time() + 600.0
+            print("[inbound:img-timeout]", local_id, f"exceeded {timeout_s}s (backing off 600s)", flush=True)
             return None, "timeout"
         err = box["err"]
         if err and ("ImageKeyUnavailable" in err or "AES" in err):
-            img_key_backoff_until["ts"] = time.time() + 180.0
+            img_key_backoff_until["ts"] = time.time() + 600.0
             print("[inbound:img-key-missing]", local_id, err[:160], flush=True)
             return None, "key_unavailable"
         if err:
@@ -1490,7 +1495,7 @@ def main() -> None:
             saved_path: Path | None = None
             delays = (0.3,) if not allow_sticker_gui_capture else (0.3, 0.6)
             for delay in delays:
-                saved_path, err = _download_image_bounded(conv_id, local_id, shard, timeout_s=3.5)
+                saved_path, err = _download_image_bounded(conv_id, local_id, shard, timeout_s=2.0)
                 if saved_path is not None:
                     break
                 if err in ("timeout", "key_unavailable", "key_backoff"):
