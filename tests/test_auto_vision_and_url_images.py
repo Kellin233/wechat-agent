@@ -835,3 +835,126 @@ def test_group_multi_image_replies_auto_merge_forward(tmp_path: Path) -> None:
     assert cmd_dm1 is not None and cmd_dm1["kind"] == "text"
     assert cmd_dm2 is not None and cmd_dm2["kind"] == "image_batch"
     db.close()
+
+
+def test_auto_url_persistent_dedup_across_restart_shortlinks_and_bare_mention(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import wechat_agent.core.session as session_mod
+    import wechat_agent.tools.web as web_mod
+    from wechat_agent.config import AgentConfig
+    from wechat_agent.core.session import SessionRuntime
+    from wechat_agent.core.tools import ToolRegistry
+    from wechat_agent.storage.db import Database
+    from wechat_agent.types import InboundEvent, OutboundItem
+
+    # Expanded NSFW guard check
+    assert web_mod._is_nsfw_social_content(text="访谈视频 #换妻 #sm") is True
+
+    pdir = tmp_path / "personas"
+    pdir.mkdir()
+    (pdir / "assistant.txt").write_text("测试人设", encoding="utf-8")
+
+    cfg = AgentConfig(
+        data_dir=tmp_path / "data",
+        personas_dir=pdir,
+        auto_url_async=False,
+        auto_url_dedup_window_s=1800.0,
+        group_cooldown_s=0.0,
+    )
+    db = Database(cfg.db_path)
+    rt1 = SessionRuntime(config=cfg, db=db, provider=_VisionCaptureProvider("总结回答"), registry=ToolRegistry())
+    rt1._self_nick = "测试助手"
+    rt1.set_group_enabled("g_dedup@chatroom", True, display_name="去重测试群")
+    with db.transaction() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO group_settings (scope_id, conversation_id, auto_url_summary, updated_at) VALUES (?, ?, 1, 1.0)",
+            ("group:g_dedup@chatroom", "g_dedup@chatroom"),
+        )
+
+    def fake_build(**kw: Any) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]]:
+        return (
+            "📕 小红书测试帖",
+            (),
+            {
+                "platform": "xiaohongshu",
+                "url": "https://www.xiaohongshu.com/discovery/item/abcdef1234567890abcdef12",
+                "text": "📕 小红书测试帖",
+                "image_paths": [],
+            },
+        )
+
+    monkeypatch.setattr(session_mod, "build_auto_url_reply", fake_build)
+
+    # 1. First share via shortlink A -> sent
+    o1 = rt1.handle_event(
+        InboundEvent(
+            event_id="ev-u-1",
+            conversation_id="g_dedup@chatroom",
+            is_group=True,
+            sender_id="u1",
+            sender_name="Alice",
+            text="http://xhslink.com/o/shortAAA",
+            mentioned=False,
+        )
+    )
+    assert o1.reason == "auto_url_summary" and len(o1.outbound_ids) == 1
+
+    # 2. Different shortlink B resolving to the SAME canonical note_id -> skipped!
+    o2 = rt1.handle_event(
+        InboundEvent(
+            event_id="ev-u-2",
+            conversation_id="g_dedup@chatroom",
+            is_group=True,
+            sender_id="u2",
+            sender_name="Bob",
+            text="http://xhslink.com/o/shortBBB",
+            mentioned=False,
+        )
+    )
+    assert o2.reason == "auto_url_duplicate_skipped" and o2.outbound_ids == ()
+
+    # 3. Simulate full service restart (brand-new SessionRuntime on same SQLite DB):
+    #    re-sending shortlink A or bare `@bot <shortlink A>` is STILL skipped!
+    rt2 = SessionRuntime(config=cfg, db=db, provider=_VisionCaptureProvider("总结回答"), registry=ToolRegistry())
+    rt2._self_nick = "测试助手"
+    o3 = rt2.handle_event(
+        InboundEvent(
+            event_id="ev-u-3",
+            conversation_id="g_dedup@chatroom",
+            is_group=True,
+            sender_id="u3",
+            sender_name="Carol",
+            text="http://xhslink.com/o/shortAAA",
+            mentioned=False,
+        )
+    )
+    assert o3.reason == "auto_url_duplicate_skipped" and o3.outbound_ids == ()
+
+    o4 = rt2.handle_event(
+        InboundEvent(
+            event_id="ev-u-4",
+            conversation_id="g_dedup@chatroom",
+            is_group=True,
+            sender_id="u3",
+            sender_name="Carol",
+            text="@测试助手 http://xhslink.com/o/shortAAA",
+            mentioned=True,
+        )
+    )
+    assert o4.reason == "auto_url_duplicate_skipped" and o4.outbound_ids == ()
+
+    # 4. Explicit question with the same URL (`@bot 总结一下 <url>`) STILL reaches the LLM!
+    o5 = rt2.handle_event(
+        InboundEvent(
+            event_id="ev-u-5",
+            conversation_id="g_dedup@chatroom",
+            is_group=True,
+            sender_id="u3",
+            sender_name="Carol",
+            text="@测试助手 总结一下 http://xhslink.com/o/shortAAA",
+            mentioned=True,
+        )
+    )
+    assert o5.reply_text == "总结回答"
+    db.close()

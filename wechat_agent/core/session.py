@@ -1166,6 +1166,107 @@ class SessionRuntime:
             ).start()
         return len(replays)
 
+    def _load_persisted_scope_urls(self, scope_id: str, *, now: float, window_s: float) -> dict[str, float]:
+        if window_s <= 0:
+            return {}
+        try:
+            with self.db.read() as conn:
+                row = conn.execute(
+                    "SELECT value FROM kv_state WHERE key = ?",
+                    (f"auto_url_seen:{scope_id}",),
+                ).fetchone()
+            if row is None:
+                return {}
+            data = json.loads(str(row["value"] or "{}"))
+            if not isinstance(data, dict):
+                return {}
+            return {
+                str(k): float(v)
+                for k, v in data.items()
+                if isinstance(k, str) and k and (now - float(v)) <= window_s
+            }
+        except Exception:
+            return {}
+
+    def _persist_scope_url_seen(self, scope_id: str, url_keys: Sequence[str], *, now: float) -> None:
+        window_s = max(0.0, float(self.config.auto_url_dedup_window_s))
+        if window_s <= 0:
+            return
+        keys = [k for k in url_keys if k]
+        if not keys:
+            return
+        try:
+            with self.db.transaction() as conn:
+                row = conn.execute(
+                    "SELECT value FROM kv_state WHERE key = ?",
+                    (f"auto_url_seen:{scope_id}",),
+                ).fetchone()
+                data: dict[str, float] = {}
+                if row is not None:
+                    try:
+                        raw = json.loads(str(row["value"] or "{}"))
+                        if isinstance(raw, dict):
+                            data = {
+                                str(k): float(v)
+                                for k, v in raw.items()
+                                if isinstance(k, str) and k and (now - float(v)) <= window_s
+                            }
+                    except Exception:
+                        data = {}
+                for k in keys:
+                    data[k] = now
+                # Keep at most 80 most-recent URLs per scope
+                if len(data) > 80:
+                    trimmed = sorted(data.items(), key=lambda kv: kv[1], reverse=True)[:80]
+                    data = dict(trimmed)
+                conn.execute(
+                    """
+                    INSERT INTO kv_state (key, value, updated_at) VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                    """,
+                    (f"auto_url_seen:{scope_id}", json.dumps(data, ensure_ascii=False), now),
+                )
+        except Exception:
+            pass
+
+    def _is_scope_url_seen(self, scope_id: str, url_key: str, *, now: float) -> bool:
+        window_s = max(0.0, float(self.config.auto_url_dedup_window_s))
+        if window_s <= 0 or not url_key:
+            return False
+        with self._rate_lock:
+            prev_ts = self._recent_scope_urls.get((scope_id, url_key))
+            if prev_ts is not None and (now - prev_ts) <= window_s:
+                return True
+        persisted = self._load_persisted_scope_urls(scope_id, now=now, window_s=window_s)
+        if url_key in persisted:
+            with self._rate_lock:
+                self._recent_scope_urls[(scope_id, url_key)] = persisted[url_key]
+            return True
+        return False
+
+    def _claim_scope_url_or_dedup(self, scope_id: str, url_key: str) -> bool:
+        """Return True if `url_key` was already processed/in-flight in `scope_id` within the dedup window."""
+        window_s = max(0.0, float(self.config.auto_url_dedup_window_s))
+        if window_s <= 0 or not url_key:
+            return False
+        now_u = time.time()
+        persisted = self._load_persisted_scope_urls(scope_id, now=now_u, window_s=window_s)
+        with self._rate_lock:
+            stale_keys = [
+                k for k, ts in self._recent_scope_urls.items() if (now_u - ts) > window_s
+            ]
+            for sk in stale_keys:
+                self._recent_scope_urls.pop(sk, None)
+            for pk, pts in persisted.items():
+                cur = self._recent_scope_urls.get((scope_id, pk))
+                if cur is None or pts > cur:
+                    self._recent_scope_urls[(scope_id, pk)] = pts
+            prev_ts = self._recent_scope_urls.get((scope_id, url_key))
+            if prev_ts is not None and (now_u - prev_ts) <= window_s:
+                return True
+            self._recent_scope_urls[(scope_id, url_key)] = now_u
+            return False
+
     def _execute_auto_url_task(
         self,
         *,
@@ -1201,7 +1302,28 @@ class SessionRuntime:
                     ambient_only=True,
                     reason="auto_url_unreadable_skipped",
                 )
+            # Second-stage dedup on resolved canonical URL (catches different xhslink/b23.tv shortlinks for the same post)
+            resolved_key = ""
             if share_rec is not None:
+                resolved_url = str(share_rec.get("url") or "").strip()
+                resolved_key = canonicalize_social_url(resolved_url) if resolved_url else ""
+                if resolved_key and resolved_key != url_key and self._is_scope_url_seen(
+                    scope.scope_id, resolved_key, now=time.time()
+                ):
+                    now_dup = time.time()
+                    with self._rate_lock:
+                        self._recent_scope_urls[(scope.scope_id, url_key)] = now_dup
+                    self._persist_scope_url_seen(scope.scope_id, (url_key, resolved_key), now=now_dup)
+                    with self.db.transaction() as conn:
+                        conn.execute(
+                            "UPDATE inbox_tasks SET status = 'done', error = 'auto_url_duplicate_skipped', updated_at = ? WHERE task_id = ?",
+                            (now_dup, task_id),
+                        )
+                    return ProcessOutcome(
+                        accepted=True,
+                        ambient_only=True,
+                        reason="auto_url_duplicate_skipped",
+                    )
                 save_last_share(self.db, scope.scope_id, share_rec)
             if (
                 scope.scope_type == "group"
@@ -1253,8 +1375,14 @@ class SessionRuntime:
                     "UPDATE inbox_tasks SET status = 'done', updated_at = ? WHERE task_id = ?",
                     (time.time(), task_id),
                 )
+            now_sent = time.time()
+            seen_keys = [url_key]
+            if resolved_key and resolved_key != url_key:
+                seen_keys.append(resolved_key)
             with self._rate_lock:
-                self._recent_scope_urls[(scope.scope_id, url_key)] = time.time()
+                for sk in seen_keys:
+                    self._recent_scope_urls[(scope.scope_id, sk)] = now_sent
+            self._persist_scope_url_seen(scope.scope_id, seen_keys, now=now_sent)
             self._notify_outbound()
             return ProcessOutcome(
                 accepted=True,
@@ -1593,6 +1721,23 @@ class SessionRuntime:
             heartflow_batch_span_s = 0.0
             explicit_direct = bool(effective_mentioned or refer_is_bot or matched is not None)
             if scope.scope_type == "group" and explicit_direct:
+                # Bare `@bot <url>` with no extra question text in a group with auto_url_summary enabled
+                # routes through the same auto_url pipeline (so merge-forward + persistent URL dedup apply).
+                if (
+                    effective_mentioned
+                    and matched is None
+                    and not refer_summary
+                    and not event.media
+                    and not is_stale_event
+                ):
+                    gs_dir = self._group_settings(scope.scope_id)
+                    direct_urls = extract_urls(clean_text)
+                    if (
+                        bool(gs_dir.get("auto_url_summary"))
+                        and len(direct_urls) == 1
+                        and clean_text.strip() == direct_urls[0]
+                    ):
+                        auto_url = direct_urls[0]
                 with self._rate_lock:
                     self._repeater_state.pop(scope.scope_id, None)
                     self._ambient_since_probe[scope.scope_id] = 0
@@ -2005,6 +2150,22 @@ class SessionRuntime:
                         reason="empty_mention_cooldown",
                     )
 
+            # Persistent per-scope URL dedup BEFORE consuming group rate-limit quota so repeated
+            # pastes of the same link are silently ignored without burning cooldown for real chat.
+            if auto_url is not None:
+                url_key = canonicalize_social_url(auto_url) or auto_url
+                if self._claim_scope_url_or_dedup(scope.scope_id, url_key):
+                    with self.db.transaction() as conn:
+                        conn.execute(
+                            "UPDATE inbox_tasks SET status = 'done', error = 'auto_url_duplicate_skipped', updated_at = ? WHERE task_id = ?",
+                            (time.time(), task_id),
+                        )
+                    return ProcessOutcome(
+                        accepted=True,
+                        ambient_only=True,
+                        reason="auto_url_duplicate_skipped",
+                    )
+
             # Rate-limit check BEFORE expensive command or LLM execution.
             # For planner-gated probes, check read-only here and consume quota ONLY if planner approves.
             need_rate_check = scope.scope_type == "group" and (
@@ -2018,6 +2179,9 @@ class SessionRuntime:
                     scope.scope_id, actor, consume=not defer_rate_consume
                 )
                 if not allowed_rl:
+                    if auto_url is not None:
+                        with self._rate_lock:
+                            self._recent_scope_urls.pop((scope.scope_id, url_key), None)
                     if claimed_group_prompt:
                         self._release_group_prompt(scope.scope_id, actor.user_id, claimed_prompt_text)
                     with self.db.transaction() as conn:
@@ -2031,35 +2195,6 @@ class SessionRuntime:
             # Mode A (Xiaohongshu/Bilibili/X): original text + HD images / compressed video + cache for follow-up Vision Q&A
             # General URLs / GitHub: concise summary
             if auto_url is not None:
-                url_key = canonicalize_social_url(auto_url) or auto_url
-                now_u = time.time()
-                dedup_window_s = 120.0
-                with self._rate_lock:
-                    # Prune stale dedup entries
-                    stale_keys = [
-                        k for k, ts in self._recent_scope_urls.items() if (now_u - ts) > dedup_window_s
-                    ]
-                    for sk in stale_keys:
-                        self._recent_scope_urls.pop(sk, None)
-                    prev_ts = self._recent_scope_urls.get((scope.scope_id, url_key))
-                    if prev_ts is not None and (now_u - prev_ts) <= dedup_window_s:
-                        dup_url = True
-                    else:
-                        self._recent_scope_urls[(scope.scope_id, url_key)] = now_u
-                        dup_url = False
-
-                if dup_url:
-                    with self.db.transaction() as conn:
-                        conn.execute(
-                            "UPDATE inbox_tasks SET status = 'done', error = 'auto_url_duplicate_skipped', updated_at = ? WHERE task_id = ?",
-                            (time.time(), task_id),
-                        )
-                    return ProcessOutcome(
-                        accepted=True,
-                        ambient_only=True,
-                        reason="auto_url_duplicate_skipped",
-                    )
-
                 if self.config.auto_url_async:
                     with self.db.transaction() as conn:
                         conn.execute(

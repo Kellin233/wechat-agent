@@ -97,6 +97,7 @@ class AgentConfig:
     bilibili_video_max_duration_s: int = 300
     auto_url_async: bool = False
     url_cache_ttl_s: float = 3600.0
+    auto_url_dedup_window_s: float = 1800.0
 
     @property
     def db_path(self) -> Path:
@@ -184,6 +185,7 @@ class AgentConfig:
             auto_url_async=os.getenv("AGENT_AUTO_URL_ASYNC", "1").strip().lower()
             not in ("0", "false", "off", "no"),
             url_cache_ttl_s=max(0.0, float(os.getenv("AGENT_URL_CACHE_TTL_S", "3600"))),
+            auto_url_dedup_window_s=max(0.0, float(os.getenv("AGENT_AUTO_URL_DEDUP_WINDOW_S", "1800"))),
             in_dialog_window_s=float(os.getenv("AGENT_IN_DIALOG_WINDOW_S", "120")),
             proactive_cooldown_s=float(os.getenv("AGENT_PROACTIVE_COOLDOWN_S", "60")),
             repeater_min_senders=max(2, int(os.getenv("AGENT_REPEATER_MIN_SENDERS", "3"))),

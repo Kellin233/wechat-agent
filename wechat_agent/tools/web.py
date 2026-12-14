@@ -787,7 +787,7 @@ _NSFW_HANDLE_RE = re.compile(
     re.IGNORECASE,
 )
 _NSFW_TEXT_RE = re.compile(
-    r"(?:射到内内|内射|颜射|口爆|中出|约炮|裸聊|自慰|黄片|色情视频|成人视频|操逼|肏逼|逼里|肉棒|鸡巴|阴茎|奶子大|福利姬|av女优|#nsfw|#r18|#porn|#hentai|onlyfans\.com)",
+    r"(?:射到内内|内射|颜射|口爆|中出|约炮|裸聊|自慰|黄片|色情视频|成人视频|情色|色情|操逼|肏逼|逼里|肉棒|鸡巴|阴茎|奶子大|福利姬|av女优|换妻|人妻互换|绿帽|调教|乱伦|潮吹|高潮|无码|有码|里番|嫖娼|#nsfw|#r18|#porn|#hentai|#sm\b|onlyfans\.com)",
     re.IGNORECASE,
 )
 _NSFW_BLOCK_MESSAGE = "🛡️ 该链接包含成人/敏感内容，为保护群聊与微信号安全已自动跳过搬运。"
