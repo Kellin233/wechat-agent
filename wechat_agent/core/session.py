@@ -1930,6 +1930,36 @@ class SessionRuntime:
                 ),
             )
 
+        # Issue #22: a synonymous retry/urge from the SAME user arriving while that user's
+        # turn is still generating waits on the in-flight leader. It is suppressed ONLY if the
+        # leader actually commits a reply; otherwise it falls through and is processed normally
+        # (never permanently swallowed by planner skip / failure / outbound dedup / tx failure).
+        if (
+            matched is None
+            and auto_url is None
+            and not event.media
+            and not refer_summary
+            and not is_pure_empty_mention
+        ):
+            inflight_turn = self.coalescer.match_inflight_followup(
+                scope_id=scope.scope_id,
+                sender_id=actor.user_id,
+                text=clean_text,
+            )
+            if inflight_turn is not None:
+                self.coalescer.register_inflight_waiter(inflight_turn, task_id)
+                if self.coalescer.wait_for_inflight_outcome(inflight_turn):
+                    with self.db.transaction() as conn:
+                        conn.execute(
+                            "UPDATE inbox_tasks SET status = 'done', error = ?, updated_at = ? WHERE task_id = ?",
+                            ("coalesced_into_inflight_turn", time.time(), task_id),
+                        )
+                    return ProcessOutcome(
+                        accepted=True,
+                        ambient_only=True,
+                        reason="coalesced_into_inflight_turn",
+                    )
+
         # Step 1.4 & 1.5: Unified TurnCoalescer (empty-@ debounce + burst coalescing + prompt dedup)
         coalesced_media = list(event.media)
         event_direct = bool(effective_mentioned or refer_is_bot)
@@ -2378,6 +2408,14 @@ class SessionRuntime:
                     if extra_lines:
                         clean_text = clean_text + "\n" + "\n".join(extra_lines)
 
+            # Issue #22: track this (scope, speaker) turn as in-flight while generating.
+            inflight_token = self.coalescer.begin_inflight_turn(
+                scope_id=scope.scope_id,
+                sender_id=actor.user_id,
+                text=clean_text,
+            )
+            inflight_handed_off = False
+
             # Wrap ALL post-claim execution (ReplyPlanner + ContextBuilder + AgentLoop) in one rollback guard
             planner_decision: PlannerDecision | None = None
             planner_hint = ""
@@ -2727,6 +2765,7 @@ class SessionRuntime:
                     allow_tools=allow_turn_tools,
                     mounted_tools=mounted_tools,
                 )
+                inflight_handed_off = True
             except Exception as exc:
                 # Release claimed followers, mark leader failed, and release prompt dedup lock on any crash
                 if claimed_group_prompt:
@@ -2743,28 +2782,92 @@ class SessionRuntime:
                             (now_r, btid),
                         )
                 raise
+            finally:
+                if not inflight_handed_off:
+                    self.coalescer.finish_inflight_turn(inflight_token)
 
-            total_in_tok = loop_res.input_tokens + (planner_decision.input_tokens if planner_decision else 0)
-            total_out_tok = loop_res.output_tokens + (planner_decision.output_tokens if planner_decision else 0)
+            reply_committed = False
+            try:
+                total_in_tok = loop_res.input_tokens + (planner_decision.input_tokens if planner_decision else 0)
+                total_out_tok = loop_res.output_tokens + (planner_decision.output_tokens if planner_decision else 0)
 
-            # Output content deduplication for group plain-text LLM replies (never blocks tool/media replies)
-            if (
-                scope.scope_type == "group"
-                and loop_res.tool_calls_executed == 0
-                and not any(it.kind != "text" for it in loop_res.outbound_items)
-                and loop_res.final_text
-                and self._is_duplicate_outbound(scope.scope_id, loop_res.final_text)
-            ):
-                if planner_trigger in ("group_repeater", "ambient_bubble"):
-                    self.heartflow.mark_reply(scope.scope_id, proactive=True)
-                    self.heartflow.finish_turn(scope.scope_id, replied=False)
-                    with self._rate_lock:
-                        self._last_proactive_reply_at[scope.scope_id] = time.time()
-                        self._ambient_since_probe[scope.scope_id] = 0
+                # Output content deduplication for group plain-text LLM replies (never blocks tool/media replies)
+                if (
+                    scope.scope_type == "group"
+                    and loop_res.tool_calls_executed == 0
+                    and not any(it.kind != "text" for it in loop_res.outbound_items)
+                    and loop_res.final_text
+                    and self._is_duplicate_outbound(scope.scope_id, loop_res.final_text)
+                ):
+                    if planner_trigger in ("group_repeater", "ambient_bubble"):
+                        self.heartflow.mark_reply(scope.scope_id, proactive=True)
+                        self.heartflow.finish_turn(scope.scope_id, replied=False)
+                        with self._rate_lock:
+                            self._last_proactive_reply_at[scope.scope_id] = time.time()
+                            self._ambient_since_probe[scope.scope_id] = 0
+                    with self.db.transaction() as conn:
+                        now_d = time.time()
+                        conn.execute(
+                            "UPDATE inbox_tasks SET status = 'done', error = 'outbound_deduped', updated_at = ? WHERE task_id = ?",
+                            (now_d, task_id),
+                        )
+                        for btid in batched_task_ids:
+                            conn.execute(
+                                "UPDATE inbox_tasks SET status = 'done', error = 'batched_single_flight', updated_at = ? WHERE task_id = ?",
+                                (now_d, btid),
+                            )
+                    return ProcessOutcome(
+                        accepted=True,
+                        ambient_only=True,
+                        reason="outbound_deduped",
+                        input_tokens=total_in_tok,
+                        output_tokens=total_out_tok,
+                    )
+
+                # Group plain-text replies may be split into natural 2~3 bubbles for
+                # delivery only; turns/silver history keep the single full final_text.
+                outbound_items = loop_res.outbound_items
+                if (
+                    scope.scope_type == "group"
+                    and matched is None
+                    and outbound_items
+                    and all(item.kind == "text" for item in outbound_items)
+                    and loop_res.final_text
+                ):
+                    bubbles = split_conversational_bubbles(loop_res.final_text)
+                    if len(bubbles) > 1:
+                        outbound_items = tuple(
+                            OutboundItem(kind="text", text=bubble) for bubble in bubbles
+                        )
+
+                # Single atomic transaction: persist turn + enqueue outbound + mark leader & followers done
                 with self.db.transaction() as conn:
+                    history.append_turn_in_tx(
+                        conn,
+                        turn_id=f"turn-{event.event_id}",
+                        actor_id=actor.user_id,
+                        actor_name=actor.display_name,
+                        messages=loop_res.turn_messages,
+                        expected_context_version=scope.context_version,
+                    )
+                    out_ids = self._enqueue_outbound_in_tx(
+                        conn,
+                        conversation_id=scope.conversation_id,
+                        items=outbound_items,
+                    )
+                    self._record_bot_silver_in_tx(
+                        conn,
+                        scope=scope,
+                        event_id=event.event_id,
+                        persona=persona,
+                        text=loop_res.final_text,
+                        outbound_ids=out_ids,
+                        outbound_items=loop_res.outbound_items,
+                        account_id=event.account_id,
+                    )
                     now_d = time.time()
                     conn.execute(
-                        "UPDATE inbox_tasks SET status = 'done', error = 'outbound_deduped', updated_at = ? WHERE task_id = ?",
+                        "UPDATE inbox_tasks SET status = 'done', updated_at = ? WHERE task_id = ?",
                         (now_d, task_id),
                     )
                     for btid in batched_task_ids:
@@ -2772,131 +2875,14 @@ class SessionRuntime:
                             "UPDATE inbox_tasks SET status = 'done', error = 'batched_single_flight', updated_at = ? WHERE task_id = ?",
                             (now_d, btid),
                         )
-                return ProcessOutcome(
-                    accepted=True,
-                    ambient_only=True,
-                    reason="outbound_deduped",
-                    input_tokens=total_in_tok,
-                    output_tokens=total_out_tok,
-                )
 
-            # Group plain-text replies may be split into natural 2~3 bubbles for
-            # delivery only; turns/silver history keep the single full final_text.
-            outbound_items = loop_res.outbound_items
-            if (
-                scope.scope_type == "group"
-                and matched is None
-                and outbound_items
-                and all(item.kind == "text" for item in outbound_items)
-                and loop_res.final_text
-            ):
-                bubbles = split_conversational_bubbles(loop_res.final_text)
-                if len(bubbles) > 1:
-                    outbound_items = tuple(
-                        OutboundItem(kind="text", text=bubble) for bubble in bubbles
-                    )
-
-            # Single atomic transaction: persist turn + enqueue outbound + mark leader & followers done
-            with self.db.transaction() as conn:
-                history.append_turn_in_tx(
-                    conn,
-                    turn_id=f"turn-{event.event_id}",
-                    actor_id=actor.user_id,
-                    actor_name=actor.display_name,
-                    messages=loop_res.turn_messages,
-                    expected_context_version=scope.context_version,
-                )
-                out_ids = self._enqueue_outbound_in_tx(
-                    conn,
-                    conversation_id=scope.conversation_id,
-                    items=outbound_items,
-                )
-                self._record_bot_silver_in_tx(
-                    conn,
-                    scope=scope,
-                    event_id=event.event_id,
-                    persona=persona,
-                    text=loop_res.final_text,
-                    outbound_ids=out_ids,
-                    outbound_items=loop_res.outbound_items,
-                    account_id=event.account_id,
-                )
-                now_d = time.time()
-                conn.execute(
-                    "UPDATE inbox_tasks SET status = 'done', updated_at = ? WHERE task_id = ?",
-                    (now_d, task_id),
-                )
-                for btid in batched_task_ids:
-                    conn.execute(
-                        "UPDATE inbox_tasks SET status = 'done', error = 'batched_single_flight', updated_at = ? WHERE task_id = ?",
-                        (now_d, btid),
-                    )
-
-            obs_ops = [
-                {"tool": tr.tool_name, "authorized": tr.authorized, "ok": tr.ok}
-                for tr in loop_res.tool_traces
-            ]
-            sig = detect_feedback_signal(clean_text)
-            if sig:
-                self.lesson_store.record_feedback(
-                    scope_id=scope.scope_id,
-                    event_id=event.event_id,
-                    turn_id=f"turn-{event.event_id}",
-                    actor_id=actor.user_id,
-                    lesson_refs=active_lesson_refs,
-                    observed_ops=obs_ops,
-                    signal_kind=sig,
-                    signal_note="explicit_user_pushback",
-                    attribution="unattributed",
-                )
-
-            failed_tools = [tr.tool_name for tr in loop_res.tool_traces if tr.authorized and not tr.ok]
-            if failed_tools:
-                self.lesson_store.record_feedback(
-                    scope_id=scope.scope_id,
-                    event_id=event.event_id,
-                    turn_id=f"turn-{event.event_id}",
-                    actor_id=actor.user_id,
-                    lesson_refs=active_lesson_refs,
-                    observed_ops=obs_ops,
-                    signal_kind="tool_execution_failure",
-                    signal_note=f"failed_tools:{','.join(failed_tools[:4])}",
-                    attribution="unattributed",
-                )
-
-            now_done = time.time()
-            if (
-                scope.scope_type == "group"
-                and loop_res.final_text
-                and detect_capability_refusal(loop_res.final_text)
-            ):
-                # One per bot turn; never stores the reply text itself.
-                self.lesson_store.record_feedback(
-                    scope_id=scope.scope_id,
-                    event_id=event.event_id,
-                    turn_id=f"turn-{event.event_id}",
-                    actor_id=actor.user_id,
-                    lesson_refs=active_lesson_refs,
-                    observed_ops=obs_ops,
-                    signal_kind="capability_refusal",
-                    signal_note="bot_final_reply_capability_limited",
-                    attribution="unattributed",
-                )
-
-            if scope.scope_type == "group" and out_ids:
-                pair_key = (scope.scope_id, actor.user_id)
-                with self._rate_lock:
-                    prev_turn = self._recent_completed_turns.get(pair_key)
-                    is_double_reply = bool(
-                        prev_turn is not None
-                        and prev_turn[1] != event.event_id
-                        and (now_done - prev_turn[0])
-                        <= float(self.config.double_reply_window_s)
-                    )
-                    self._recent_completed_turns[pair_key] = (now_done, event.event_id)
-                if is_double_reply:
-                    # One record per adjacent completed-turn pair; multi-bubble single turns
-                    # only reach here once.
+                reply_committed = bool(out_ids)
+                obs_ops = [
+                    {"tool": tr.tool_name, "authorized": tr.authorized, "ok": tr.ok}
+                    for tr in loop_res.tool_traces
+                ]
+                sig = detect_feedback_signal(clean_text)
+                if sig:
                     self.lesson_store.record_feedback(
                         scope_id=scope.scope_id,
                         event_id=event.event_id,
@@ -2904,90 +2890,157 @@ class SessionRuntime:
                         actor_id=actor.user_id,
                         lesson_refs=active_lesson_refs,
                         observed_ops=obs_ops,
-                        signal_kind="double_reply_burst",
-                        signal_note="two_completed_turns_within_window",
+                        signal_kind=sig,
+                        signal_note="explicit_user_pushback",
                         attribution="unattributed",
                     )
 
-            is_rapid_repeat = False
-            norm_prompt = re.sub(r"\s+", "", clean_text).lower()
-            with self._rate_lock:
-                self._last_bot_reply_at[scope.scope_id] = now_done
-                if out_ids and empty_debounce_no_content:
-                    self._last_empty_mention_reply_at[scope.scope_id] = now_done
-                ut_key = (scope.scope_id, actor.user_id)
-                ut_q = self._recent_user_turns.setdefault(ut_key, deque(maxlen=6))
-                while ut_q and (now_done - ut_q[0][0]) > 120.0:
-                    ut_q.popleft()
-                if len(norm_prompt) >= 4:
-                    for _, prev_p in ut_q:
-                        if prev_p and (prev_p == norm_prompt or (len(prev_p) >= 4 and (prev_p in norm_prompt or norm_prompt in prev_p))):
-                            is_rapid_repeat = True
-                            break
-                ut_q.append((now_done, norm_prompt[:120]))
-
-            if is_rapid_repeat and not sig:
-                self.lesson_store.record_feedback(
-                    scope_id=scope.scope_id,
-                    event_id=event.event_id,
-                    turn_id=f"turn-{event.event_id}",
-                    actor_id=actor.user_id,
-                    lesson_refs=active_lesson_refs,
-                    observed_ops=obs_ops,
-                    signal_kind="rapid_repeat_followup",
-                    signal_note="same_user_repeated_request_within_120s",
-                    attribution="unattributed",
-                )
-
-            if scope.scope_type == "group":
-                if loop_res.final_text:
-                    self._record_outbound_text(scope.scope_id, loop_res.final_text)
-                is_proactive_turn = planner_trigger in ("group_repeater", "ambient_bubble")
-                # A genuine text reply (even when initiated by ambient_bubble) means the bot
-                # is now actively conversing with `actor.user_id`; refresh their dialog momentum
-                # so an immediate follow-up is not silently dropped by proactive_cooldown.
-                # Repeater chimes stay non-sticky.
-                should_refresh_dialog = (
-                    (not is_proactive_turn)
-                    or (
-                        self.heartflow.mode == "soft"
-                        and planner_trigger == "ambient_bubble"
-                        and bool(loop_res.final_text)
+                failed_tools = [tr.tool_name for tr in loop_res.tool_traces if tr.authorized and not tr.ok]
+                if failed_tools:
+                    self.lesson_store.record_feedback(
+                        scope_id=scope.scope_id,
+                        event_id=event.event_id,
+                        turn_id=f"turn-{event.event_id}",
+                        actor_id=actor.user_id,
+                        lesson_refs=active_lesson_refs,
+                        observed_ops=obs_ops,
+                        signal_kind="tool_execution_failure",
+                        signal_note=f"failed_tools:{','.join(failed_tools[:4])}",
+                        attribution="unattributed",
                     )
-                )
-                self.heartflow.mark_reply(
-                    scope.scope_id,
-                    proactive=is_proactive_turn,
-                    sender_id=actor.user_id,
-                    refresh_dialog=should_refresh_dialog,
-                )
-                self.heartflow.finish_turn(scope.scope_id, replied=True)
-                with self._rate_lock:
-                    # Reset ambient bubble counter on any bot reply so it never fires right after speaking
-                    self._ambient_since_probe[scope.scope_id] = 0
-                    if is_proactive_turn:
-                        self._last_proactive_reply_at[scope.scope_id] = now_done
-                    if should_refresh_dialog:
-                        self._active_dialog_until[(scope.scope_id, actor.user_id)] = (
-                            now_done + float(self.config.in_dialog_window_s)
+
+                now_done = time.time()
+                if (
+                    scope.scope_type == "group"
+                    and loop_res.final_text
+                    and detect_capability_refusal(loop_res.final_text)
+                ):
+                    # One per bot turn; never stores the reply text itself.
+                    self.lesson_store.record_feedback(
+                        scope_id=scope.scope_id,
+                        event_id=event.event_id,
+                        turn_id=f"turn-{event.event_id}",
+                        actor_id=actor.user_id,
+                        lesson_refs=active_lesson_refs,
+                        observed_ops=obs_ops,
+                        signal_kind="capability_refusal",
+                        signal_note="bot_final_reply_capability_limited",
+                        attribution="unattributed",
+                    )
+
+                if scope.scope_type == "group" and out_ids:
+                    pair_key = (scope.scope_id, actor.user_id)
+                    with self._rate_lock:
+                        prev_turn = self._recent_completed_turns.get(pair_key)
+                        is_double_reply = bool(
+                            prev_turn is not None
+                            and prev_turn[1] != event.event_id
+                            and (now_done - prev_turn[0])
+                            <= float(self.config.double_reply_window_s)
+                        )
+                        self._recent_completed_turns[pair_key] = (now_done, event.event_id)
+                    if is_double_reply:
+                        # One record per adjacent completed-turn pair; multi-bubble single turns
+                        # only reach here once.
+                        self.lesson_store.record_feedback(
+                            scope_id=scope.scope_id,
+                            event_id=event.event_id,
+                            turn_id=f"turn-{event.event_id}",
+                            actor_id=actor.user_id,
+                            lesson_refs=active_lesson_refs,
+                            observed_ops=obs_ops,
+                            signal_kind="double_reply_burst",
+                            signal_note="two_completed_turns_within_window",
+                            attribution="unattributed",
                         )
 
-            reply_reason = (
-                "group_repeater"
-                if planner_trigger == "group_repeater"
-                else ("ambient_bubble" if planner_trigger == "ambient_bubble" else "agent_replied")
-            )
-            self._notify_outbound()
-            return ProcessOutcome(
-                accepted=True,
-                reply_text=loop_res.final_text,
-                outbound_ids=tuple(out_ids),
-                reason=reply_reason,
-                tool_traces=loop_res.tool_traces,
-                active_lesson_refs=active_lesson_refs,
-                input_tokens=total_in_tok,
-                output_tokens=total_out_tok,
-            )
+                is_rapid_repeat = False
+                norm_prompt = re.sub(r"\s+", "", clean_text).lower()
+                with self._rate_lock:
+                    self._last_bot_reply_at[scope.scope_id] = now_done
+                    if out_ids and empty_debounce_no_content:
+                        self._last_empty_mention_reply_at[scope.scope_id] = now_done
+                    ut_key = (scope.scope_id, actor.user_id)
+                    ut_q = self._recent_user_turns.setdefault(ut_key, deque(maxlen=6))
+                    while ut_q and (now_done - ut_q[0][0]) > 120.0:
+                        ut_q.popleft()
+                    if len(norm_prompt) >= 4:
+                        for _, prev_p in ut_q:
+                            if prev_p and (prev_p == norm_prompt or (len(prev_p) >= 4 and (prev_p in norm_prompt or norm_prompt in prev_p))):
+                                is_rapid_repeat = True
+                                break
+                    ut_q.append((now_done, norm_prompt[:120]))
+
+                if is_rapid_repeat and not sig:
+                    self.lesson_store.record_feedback(
+                        scope_id=scope.scope_id,
+                        event_id=event.event_id,
+                        turn_id=f"turn-{event.event_id}",
+                        actor_id=actor.user_id,
+                        lesson_refs=active_lesson_refs,
+                        observed_ops=obs_ops,
+                        signal_kind="rapid_repeat_followup",
+                        signal_note="same_user_repeated_request_within_120s",
+                        attribution="unattributed",
+                    )
+
+                if scope.scope_type == "group":
+                    if loop_res.final_text:
+                        self._record_outbound_text(scope.scope_id, loop_res.final_text)
+                    is_proactive_turn = planner_trigger in ("group_repeater", "ambient_bubble")
+                    # A genuine text reply (even when initiated by ambient_bubble) means the bot
+                    # is now actively conversing with `actor.user_id`; refresh their dialog momentum
+                    # so an immediate follow-up is not silently dropped by proactive_cooldown.
+                    # Repeater chimes stay non-sticky.
+                    should_refresh_dialog = (
+                        (not is_proactive_turn)
+                        or (
+                            self.heartflow.mode == "soft"
+                            and planner_trigger == "ambient_bubble"
+                            and bool(loop_res.final_text)
+                        )
+                    )
+                    self.heartflow.mark_reply(
+                        scope.scope_id,
+                        proactive=is_proactive_turn,
+                        sender_id=actor.user_id,
+                        refresh_dialog=should_refresh_dialog,
+                    )
+                    self.heartflow.finish_turn(scope.scope_id, replied=True)
+                    with self._rate_lock:
+                        # Reset ambient bubble counter on any bot reply so it never fires right after speaking
+                        self._ambient_since_probe[scope.scope_id] = 0
+                        if is_proactive_turn:
+                            self._last_proactive_reply_at[scope.scope_id] = now_done
+                        if should_refresh_dialog:
+                            self._active_dialog_until[(scope.scope_id, actor.user_id)] = (
+                                now_done + float(self.config.in_dialog_window_s)
+                            )
+
+                reply_reason = (
+                    "group_repeater"
+                    if planner_trigger == "group_repeater"
+                    else ("ambient_bubble" if planner_trigger == "ambient_bubble" else "agent_replied")
+                )
+                self._notify_outbound()
+                return ProcessOutcome(
+                    accepted=True,
+                    reply_text=loop_res.final_text,
+                    outbound_ids=tuple(out_ids),
+                    reason=reply_reason,
+                    tool_traces=loop_res.tool_traces,
+                    active_lesson_refs=active_lesson_refs,
+                    input_tokens=total_in_tok,
+                    output_tokens=total_out_tok,
+                )
+            finally:
+                self.coalescer.finish_inflight_turn(
+                    inflight_token,
+                    reply_committed=reply_committed,
+                    done_reason=(
+                        "reply_committed" if reply_committed else "turn_not_committed"
+                    ),
+                )
 
     def _maybe_record_undo_feedback(
         self,

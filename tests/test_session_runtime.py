@@ -537,3 +537,454 @@ def test_group_recent_image_attached_to_followup_mention(tmp_path: Path) -> None
     assert q3.reason == "agent_replied"
     assert isinstance(seen_contents[2], str)
     db.close()
+
+
+class _BlockingProvider:
+    """Synthetic provider: first call blocks until released; later calls return immediately."""
+
+    def __init__(self, *, fail_first: bool = False) -> None:
+        import threading
+
+        self.lock = threading.Lock()
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.seen: list[str] = []
+        self.fail_first = fail_first
+
+    def chat(
+        self,
+        *,
+        instructions: str,
+        messages: Sequence[dict[str, Any]],
+        tools: Sequence[dict[str, Any]] = (),
+        timeout_s: float = 40.0,
+        session_key: str = "",
+    ) -> LLMResponse:
+        with self.lock:
+            call_no = len(self.seen) + 1
+            self.seen.append(str(messages[-1].get("content") or ""))
+        if call_no == 1:
+            self.started.set()
+            self.release.wait(timeout=5.0)
+            if self.fail_first:
+                raise RuntimeError("synthetic_model_failure")
+        return LLMResponse(content=f"合成摘要回复#{call_no}")
+
+
+def _make_runtime_with_provider(
+    tmp_path: Path,
+    prov: Any,
+    *,
+    planner_provider: Any = None,
+    **overrides: Any,
+) -> SessionRuntime:
+    personas_dir = tmp_path / "personas"
+    personas_dir.mkdir()
+    (personas_dir / "assistant.md").write_text("---\nname: 助手\n---\n你是助手。", encoding="utf-8")
+    cfg_kwargs: dict[str, Any] = dict(
+        data_dir=tmp_path / "data",
+        personas_dir=personas_dir,
+        admin_user_id="synth_admin_22",
+        group_cooldown_s=0.0,
+        group_hourly_cap=0,
+        output_dedup_window_s=0.0,
+        group_prompt_dedup_window_s=0.0,
+        burst_quiet_s=0.0,
+    )
+    cfg_kwargs.update(overrides)
+    cfg = AgentConfig(**cfg_kwargs)
+    db = Database(cfg.db_path)
+    reg = ToolRegistry()
+    register_builtin_tools(reg, personas_dir=personas_dir, default_persona="assistant")
+    rt = SessionRuntime(
+        config=cfg,
+        db=db,
+        provider=prov,
+        registry=reg,
+        planner_provider=planner_provider,
+    )
+    rt.sync_heartbeat(startup=True, self_nick="助手")
+    rt.set_group_enabled("synth-group-22", True, display_name="合成22群")
+    return rt
+
+
+def _make_blocking_runtime(tmp_path: Path) -> tuple[SessionRuntime, _BlockingProvider]:
+    prov = _BlockingProvider()
+    rt = _make_runtime_with_provider(tmp_path, prov)
+    return rt, prov
+
+
+def _outbound_count(rt: SessionRuntime) -> int:
+    with rt.db.read() as conn:
+        return int(
+            conn.execute(
+                "SELECT COUNT(*) FROM outbound_commands WHERE conversation_id = ?",
+                ("synth-group-22",),
+            ).fetchone()[0]
+        )
+
+
+def _watch_inflight_match(
+    rt: SessionRuntime,
+    monkeypatch: Any,
+    predicate: Any,
+) -> Any:
+    """Wrap the coalescer intent matcher to signal deterministically when a follow-up arrived."""
+    import threading
+
+    orig = rt.coalescer.match_inflight_followup
+    reached = threading.Event()
+
+    def _tracked(*, scope_id: str, sender_id: str, text: str) -> Any:
+        turn = orig(scope_id=scope_id, sender_id=sender_id, text=text)
+        if predicate(scope_id, sender_id, text):
+            reached.set()
+        return turn
+
+    monkeypatch.setattr(rt.coalescer, "match_inflight_followup", _tracked)
+    return reached
+
+
+def test_inflight_same_user_synonymous_prompt_merges_into_single_reply(tmp_path: Path) -> None:
+    import threading
+
+    rt, prov = _make_blocking_runtime(tmp_path)
+    outcomes: dict[str, Any] = {}
+
+    def _first() -> None:
+        outcomes["first"] = rt.handle_event(
+            InboundEvent("inflight-dup-1", "synth-group-22", True, "u_synth_22", "合成用户甲", "总结一下", True)
+        )
+
+    def _second() -> None:
+        outcomes["second"] = rt.handle_event(
+            InboundEvent("inflight-dup-2", "synth-group-22", True, "u_synth_22", "合成用户甲", "总结呢", True)
+        )
+
+    t1 = threading.Thread(target=_first)
+    t1.start()
+    assert prov.started.wait(timeout=2.0)
+    t2 = threading.Thread(target=_second)
+    t2.start()
+    # Deterministic synchronization: wait until the follow-up is registered as a waiter.
+    assert rt.coalescer.wait_for_inflight_waiter(
+        scope_id="group:synth-group-22",
+        sender_id="u_synth_22",
+        timeout_s=2.0,
+    )
+    prov.release.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert not t1.is_alive() and not t2.is_alive()
+
+    assert len(prov.seen) == 1
+    assert outcomes["first"].reason == "agent_replied"
+    assert outcomes["second"].ambient_only is True
+    assert outcomes["second"].reason == "coalesced_into_inflight_turn"
+    assert _outbound_count(rt) == 1
+    assert rt.coalescer._inflight_turns == {}
+    rt.db.close()
+
+
+def test_inflight_different_request_is_processed_after_current_turn(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import threading
+
+    rt, prov = _make_blocking_runtime(tmp_path)
+    outcomes: dict[str, Any] = {}
+    reached = _watch_inflight_match(
+        rt, monkeypatch, lambda _sid, _uid, text: "明天的天气" in text
+    )
+
+    def _first() -> None:
+        outcomes["first"] = rt.handle_event(
+            InboundEvent("inflight-new-1", "synth-group-22", True, "u_synth_22", "合成用户甲", "总结一下", True)
+        )
+
+    def _second() -> None:
+        outcomes["second"] = rt.handle_event(
+            InboundEvent("inflight-new-2", "synth-group-22", True, "u_synth_22", "合成用户甲", "帮我查一下明天的天气", True)
+        )
+
+    t1 = threading.Thread(target=_first)
+    t1.start()
+    assert prov.started.wait(timeout=2.0)
+    t2 = threading.Thread(target=_second)
+    t2.start()
+    assert reached.wait(timeout=2.0)
+    prov.release.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert not t1.is_alive() and not t2.is_alive()
+
+    assert len(prov.seen) == 2
+    assert "明天的天气" in prov.seen[1]
+    assert outcomes["first"].reason == "agent_replied"
+    assert outcomes["second"].reason == "agent_replied"
+    assert outcomes["second"].outbound_ids
+    rt.db.close()
+
+
+def test_inflight_other_user_is_not_merged_into_current_users_turn(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import threading
+
+    rt, prov = _make_blocking_runtime(tmp_path)
+    outcomes: dict[str, Any] = {}
+    reached = _watch_inflight_match(
+        rt, monkeypatch, lambda _sid, uid, _text: uid == "u_synth_22_b"
+    )
+
+    def _first() -> None:
+        outcomes["first"] = rt.handle_event(
+            InboundEvent("inflight-iso-1", "synth-group-22", True, "u_synth_22_a", "合成用户甲", "总结一下", True)
+        )
+
+    def _second() -> None:
+        outcomes["second"] = rt.handle_event(
+            InboundEvent("inflight-iso-2", "synth-group-22", True, "u_synth_22_b", "合成用户乙", "帮我总结一下今天的重点", True)
+        )
+
+    t1 = threading.Thread(target=_first)
+    t1.start()
+    assert prov.started.wait(timeout=2.0)
+    t2 = threading.Thread(target=_second)
+    t2.start()
+    assert reached.wait(timeout=2.0)
+    prov.release.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert not t1.is_alive() and not t2.is_alive()
+
+    assert len(prov.seen) == 2
+    assert "今天的重点" not in prov.seen[0]
+    assert "今天的重点" in prov.seen[1]
+    assert outcomes["first"].reason == "agent_replied"
+    assert outcomes["second"].reason == "agent_replied"
+    rt.db.close()
+
+
+def test_inflight_synonymous_followup_waiter_runs_when_leader_model_fails(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    prov = _BlockingProvider(fail_first=True)
+    rt = _make_runtime_with_provider(tmp_path, prov)
+    outcomes: dict[str, Any] = {}
+    errors: list[BaseException] = []
+
+    def _first() -> None:
+        try:
+            outcomes["first"] = rt.handle_event(
+                InboundEvent("inflight-fail-1", "synth-group-22", True, "u_synth_22", "合成用户甲", "总结一下", True)
+            )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def _second() -> None:
+        outcomes["second"] = rt.handle_event(
+            InboundEvent("inflight-fail-2", "synth-group-22", True, "u_synth_22", "合成用户甲", "总结呢", True)
+        )
+
+    t1 = threading.Thread(target=_first)
+    t1.start()
+    assert prov.started.wait(timeout=2.0)
+    t2 = threading.Thread(target=_second)
+    t2.start()
+    assert rt.coalescer.wait_for_inflight_waiter(
+        scope_id="group:synth-group-22",
+        sender_id="u_synth_22",
+        timeout_s=2.0,
+    )
+    prov.release.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert not t1.is_alive() and not t2.is_alive()
+
+    assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+    assert len(prov.seen) == 2
+    assert outcomes["second"].reason == "agent_replied"
+    assert outcomes["second"].outbound_ids
+    assert _outbound_count(rt) == 1
+    assert rt.coalescer._inflight_turns == {}
+    rt.db.close()
+
+
+def test_inflight_synonymous_followup_waiter_runs_when_leader_planner_skips(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    class _BlockingSkipPlanner:
+        def __init__(self) -> None:
+            self.started = threading.Event()
+            self.release = threading.Event()
+            self.calls: list[dict[str, Any]] = []
+
+        def chat(self, **kwargs: Any) -> LLMResponse:
+            self.calls.append(kwargs)
+            if len(self.calls) == 1:
+                self.started.set()
+                self.release.wait(timeout=5.0)
+                return LLMResponse(
+                    content='{"action":"skip","reason":"synthetic_planner_skip"}'
+                )
+            return LLMResponse(content='{"action":"reply","reason":"synthetic_reply"}')
+
+    class _SimpleProvider:
+        def __init__(self) -> None:
+            self.seen: list[str] = []
+
+        def chat(self, *, messages: Sequence[dict[str, Any]], **kwargs: Any) -> LLMResponse:
+            self.seen.append(str(messages[-1].get("content") or ""))
+            return LLMResponse(content=f"合成回复#{len(self.seen)}")
+
+    prov = _SimpleProvider()
+    planner = _BlockingSkipPlanner()
+    rt = _make_runtime_with_provider(tmp_path, prov, planner_provider=planner)
+    outcomes: dict[str, Any] = {}
+
+    # Seed an active dialog from the same user, then the unmentioned first turn hits the planner.
+    seed = rt.handle_event(
+        InboundEvent("planner-seed", "synth-group-22", True, "u_synth_22", "合成用户甲", "@助手 开场", True)
+    )
+    assert seed.reason == "agent_replied"
+
+    def _first() -> None:
+        outcomes["first"] = rt.handle_event(
+            InboundEvent("planner-first", "synth-group-22", True, "u_synth_22", "合成用户甲", "总结一下", False)
+        )
+
+    def _second() -> None:
+        outcomes["second"] = rt.handle_event(
+            InboundEvent("planner-second", "synth-group-22", True, "u_synth_22", "合成用户甲", "总结呢", True)
+        )
+
+    t1 = threading.Thread(target=_first)
+    t1.start()
+    assert planner.started.wait(timeout=2.0)
+    t2 = threading.Thread(target=_second)
+    t2.start()
+    assert rt.coalescer.wait_for_inflight_waiter(
+        scope_id="group:synth-group-22",
+        sender_id="u_synth_22",
+        timeout_s=2.0,
+    )
+    planner.release.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert not t1.is_alive() and not t2.is_alive()
+
+    assert outcomes["first"].ambient_only is True
+    assert outcomes["first"].reason == "planner_skip"
+    assert len(planner.calls) == 1
+    assert len(prov.seen) == 2  # seed reply + follow-up reply
+    assert outcomes["second"].reason == "agent_replied"
+    assert outcomes["second"].outbound_ids
+    assert _outbound_count(rt) == 2  # seed reply + follow-up reply; leader skipped
+    assert rt.coalescer._inflight_turns == {}
+    rt.db.close()
+
+
+def test_inflight_synonymous_followup_waiter_runs_when_leader_outbound_deduped(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    prov = _BlockingProvider()
+    rt = _make_runtime_with_provider(tmp_path, prov, output_dedup_window_s=45.0)
+    rt.coalescer.record_outbound_text("group:synth-group-22", "合成摘要回复#1")
+    outcomes: dict[str, Any] = {}
+
+    def _first() -> None:
+        outcomes["first"] = rt.handle_event(
+            InboundEvent("inflight-dedup-1", "synth-group-22", True, "u_synth_22", "合成用户甲", "总结一下", True)
+        )
+
+    def _second() -> None:
+        outcomes["second"] = rt.handle_event(
+            InboundEvent("inflight-dedup-2", "synth-group-22", True, "u_synth_22", "合成用户甲", "总结呢", True)
+        )
+
+    t1 = threading.Thread(target=_first)
+    t1.start()
+    assert prov.started.wait(timeout=2.0)
+    t2 = threading.Thread(target=_second)
+    t2.start()
+    assert rt.coalescer.wait_for_inflight_waiter(
+        scope_id="group:synth-group-22",
+        sender_id="u_synth_22",
+        timeout_s=2.0,
+    )
+    prov.release.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert not t1.is_alive() and not t2.is_alive()
+
+    assert outcomes["first"].ambient_only is True
+    assert outcomes["first"].reason == "outbound_deduped"
+    assert len(prov.seen) == 2
+    assert outcomes["second"].reason == "agent_replied"
+    assert outcomes["second"].outbound_ids
+    assert _outbound_count(rt) == 1
+    assert rt.coalescer._inflight_turns == {}
+    rt.db.close()
+
+
+def test_inflight_synonymous_followup_not_lost_when_leader_commit_fails_and_marker_released(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import threading
+
+    rt, prov = _make_blocking_runtime(tmp_path)
+    orig_enqueue = rt._enqueue_outbound_in_tx
+    fail_once = {"armed": True}
+
+    def _flaky_enqueue(conn: Any, *, conversation_id: str, items: Any) -> list[str]:
+        if fail_once["armed"]:
+            fail_once["armed"] = False
+            raise RuntimeError("synthetic_commit_failure")
+        return orig_enqueue(conn, conversation_id=conversation_id, items=items)
+
+    monkeypatch.setattr(rt, "_enqueue_outbound_in_tx", _flaky_enqueue)
+    outcomes: dict[str, Any] = {}
+    errors: list[BaseException] = []
+
+    def _first() -> None:
+        try:
+            outcomes["first"] = rt.handle_event(
+                InboundEvent("inflight-tx-1", "synth-group-22", True, "u_synth_22", "合成用户甲", "总结一下", True)
+            )
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def _second() -> None:
+        outcomes["second"] = rt.handle_event(
+            InboundEvent("inflight-tx-2", "synth-group-22", True, "u_synth_22", "合成用户甲", "总结呢", True)
+        )
+
+    t1 = threading.Thread(target=_first)
+    t1.start()
+    assert prov.started.wait(timeout=2.0)
+    t2 = threading.Thread(target=_second)
+    t2.start()
+    assert rt.coalescer.wait_for_inflight_waiter(
+        scope_id="group:synth-group-22",
+        sender_id="u_synth_22",
+        timeout_s=2.0,
+    )
+    prov.release.set()
+    t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
+    assert not t1.is_alive() and not t2.is_alive()
+
+    assert len(errors) == 1 and isinstance(errors[0], RuntimeError)
+    assert len(prov.seen) == 2
+    assert outcomes["second"].reason == "agent_replied"
+    assert outcomes["second"].outbound_ids
+    assert _outbound_count(rt) == 1
+    assert rt.coalescer._inflight_turns == {}
+    rt.db.close()

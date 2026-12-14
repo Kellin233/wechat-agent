@@ -40,6 +40,81 @@ def normalize_dedup_text(text: str) -> str:
     return _DEDUP_STRIP_RE.sub("", (text or "").strip()).lower()
 
 
+_AT_TOKEN_STRIP_RE = re.compile(r"@[^\s\u2005]+")
+_RETRY_PREFIXES = ("帮我", "请你", "麻烦你", "麻烦", "给我", "请", "再")
+_RETRY_SUFFIX_RE = re.compile(r"(?:一下|下|呢|吗|吧|啊|呀|哦|嘛)+$")
+_URGENT_FOLLOWUP_RE = re.compile(
+    r"^(?:怎么还没好吗|怎么还没好|怎么还没|怎么还|好了没有|好了没|好了吗|好没|"
+    r"快点|快一点|赶紧|还没好吗|还没好|咋还没好|咋还没|"
+    r"怎么这么慢|催一下|麻烦快点|急死了)+$"
+)
+_NON_RETRY_ACK_RE = re.compile(
+    r"^(?:(?:好的|好吧|谢谢|感谢|多谢|收到|明白|知道了|在吗|在不在|人呢|还在吗|"
+    r"没问题|可以|行|好|嗯|恩|哦|ok)(?:啦|了|呀|啊|哦|呢|吧|哈|的)*)+$"
+)
+
+
+def _strip_mentions_for_intent(text: str) -> str:
+    return _AT_TOKEN_STRIP_RE.sub("", (text or "").strip())
+
+
+def _strip_retry_affixes(norm: str) -> tuple[str, bool]:
+    """Trim only boundary politeness/retry affixes; never delete single chars cross-word."""
+    raw = norm
+    trimmed = False
+    changed = True
+    while changed:
+        changed = False
+        for prefix in _RETRY_PREFIXES:
+            if raw.startswith(prefix) and len(raw) > len(prefix):
+                raw = raw[len(prefix) :]
+                trimmed = True
+                changed = True
+                break
+    m = _RETRY_SUFFIX_RE.search(raw)
+    if m is not None and m.start() > 0:
+        raw = raw[: m.start()]
+        trimmed = True
+    return raw, trimmed
+
+
+def normalize_followup_intent(text: str) -> str:
+    norm = normalize_dedup_text(_strip_mentions_for_intent(text))
+    core, _ = _strip_retry_affixes(norm)
+    return core
+
+
+def is_same_intent_followup(primary_text: str, followup_text: str) -> bool:
+    """Conservatively match a same-user retry/urge for the same in-flight request.
+
+    Never treats pure acknowledgements/thanks/presence checks as retries, and never
+    strips single filler characters globally (which caused accidental substring merges).
+    """
+    p_raw = normalize_dedup_text(_strip_mentions_for_intent(primary_text))
+    f_raw = normalize_dedup_text(_strip_mentions_for_intent(followup_text))
+    if not p_raw or not f_raw:
+        return False
+    if _NON_RETRY_ACK_RE.fullmatch(f_raw):
+        return False
+    if p_raw == f_raw:
+        return True
+    if _URGENT_FOLLOWUP_RE.fullmatch(f_raw):
+        return True
+    p_core, _ = _strip_retry_affixes(p_raw)
+    f_core, f_trimmed = _strip_retry_affixes(f_raw)
+    if not p_core or not f_core:
+        return False
+    if p_core == f_core:
+        return True
+    # A shorter retry of the same leading action is accepted only when it is clearly
+    # retry-shaped: boundary-trimmed particle or the primary continues with "一下".
+    if len(f_core) >= 2 and len(f_core) < len(p_core) and p_core.startswith(f_core):
+        remainder = p_core[len(f_core) :]
+        if f_trimmed or remainder.startswith("一下"):
+            return True
+    return False
+
+
 def char_bigram_jaccard(a: str, b: str) -> float:
     if len(a) < 2 or len(b) < 2:
         return 1.0 if a == b else 0.0
@@ -100,6 +175,18 @@ class BurstBuffer:
     leader_privileged: bool = False
 
 
+@dataclass
+class InflightTurn:
+    scope_id: str
+    sender_id: str
+    text: str
+    started_at: float = 0.0
+    waiters: list[str] = field(default_factory=list)
+    resolved: bool = False
+    reply_committed: bool = False
+    done_reason: str = ""
+
+
 @dataclass(frozen=True)
 class CoalesceOutcome:
     """Result of waiting on either empty-@ debounce or burst coalescing."""
@@ -127,9 +214,11 @@ class TurnCoalescer:
         *,
         output_dedup_window_s: float = 45.0,
         group_prompt_dedup_window_s: float = 15.0,
+        inflight_turn_ttl_s: float = 120.0,
     ) -> None:
         self.output_dedup_window_s = float(output_dedup_window_s)
         self.group_prompt_dedup_window_s = float(group_prompt_dedup_window_s)
+        self.inflight_turn_ttl_s = float(inflight_turn_ttl_s)
 
         self._dedup_lock = threading.Lock()
         self._recent_outbound: dict[str, deque[tuple[float, str]]] = {}
@@ -140,6 +229,9 @@ class TurnCoalescer:
 
         self.empty_mention_cond = threading.Condition()
         self.empty_mention_buffers: dict[tuple[str, str], EmptyMentionBuffer] = {}
+
+        self._inflight_cond = threading.Condition()
+        self._inflight_turns: dict[tuple[str, str], InflightTurn] = {}
 
     # ------------------------------------------------------------------ dedup
     def is_duplicate_outbound(self, scope_id: str, text: str) -> bool:
@@ -209,6 +301,167 @@ class TurnCoalescer:
                 if not (sid == sender_id and pnorm == norm)
             )
             self._recent_group_prompts[scope_id] = kept
+
+    # ----------------------------------------------------- in-flight turns
+    def _prune_stale_inflight_locked(self, now: float | None = None) -> None:
+        """Expire in-flight records whose leader never released them (timeout fallback)."""
+        now_m = time.monotonic() if now is None else now
+        ttl = self.inflight_turn_ttl_s
+        if ttl <= 0:
+            return
+        stale_keys = [
+            key
+            for key, turn in self._inflight_turns.items()
+            if (now_m - turn.started_at) > ttl
+        ]
+        for key in stale_keys:
+            turn = self._inflight_turns.pop(key, None)
+            if turn is not None:
+                turn.reply_committed = False
+                turn.done_reason = "inflight_timeout"
+                turn.resolved = True
+        if stale_keys:
+            self._inflight_cond.notify_all()
+
+    def begin_inflight_turn(self, *, scope_id: str, sender_id: str, text: str) -> InflightTurn:
+        now = time.monotonic()
+        turn = InflightTurn(
+            scope_id=scope_id,
+            sender_id=sender_id,
+            text=text or "",
+            started_at=now,
+        )
+        key = (scope_id, sender_id)
+        with self._inflight_cond:
+            self._prune_stale_inflight_locked(now)
+            old = self._inflight_turns.get(key)
+            if old is not None and old is not turn:
+                old.reply_committed = False
+                old.done_reason = "inflight_superseded"
+                old.resolved = True
+            self._inflight_turns[key] = turn
+            self._inflight_cond.notify_all()
+        return turn
+
+    def finish_inflight_turn(
+        self,
+        turn: InflightTurn | None,
+        *,
+        reply_committed: bool = False,
+        done_reason: str = "",
+    ) -> None:
+        if turn is None:
+            return
+        key = (turn.scope_id, turn.sender_id)
+        with self._inflight_cond:
+            if not turn.resolved:
+                turn.reply_committed = bool(reply_committed)
+                turn.done_reason = done_reason or (
+                    "reply_committed" if reply_committed else "turn_not_committed"
+                )
+                turn.resolved = True
+            if self._inflight_turns.get(key) is turn:
+                self._inflight_turns.pop(key, None)
+            self._inflight_cond.notify_all()
+
+    def match_inflight_followup(
+        self,
+        *,
+        scope_id: str,
+        sender_id: str,
+        text: str,
+    ) -> InflightTurn | None:
+        key = (scope_id, sender_id)
+        with self._inflight_cond:
+            self._prune_stale_inflight_locked()
+            cur = self._inflight_turns.get(key)
+            if cur is None:
+                return None
+            if not is_same_intent_followup(cur.text, text):
+                return None
+            return cur
+
+    def is_same_intent_inflight_followup(
+        self,
+        *,
+        scope_id: str,
+        sender_id: str,
+        text: str,
+    ) -> bool:
+        return (
+            self.match_inflight_followup(
+                scope_id=scope_id,
+                sender_id=sender_id,
+                text=text,
+            )
+            is not None
+        )
+
+    def register_inflight_waiter(self, turn: InflightTurn | None, task_id: str) -> bool:
+        if turn is None:
+            return False
+        with self._inflight_cond:
+            self._prune_stale_inflight_locked()
+            if task_id and task_id not in turn.waiters:
+                turn.waiters.append(task_id)
+            self._inflight_cond.notify_all()
+        return True
+
+    def wait_for_inflight_waiter(
+        self,
+        *,
+        scope_id: str,
+        sender_id: str,
+        timeout_s: float = 2.0,
+    ) -> bool:
+        """Wait until an active in-flight turn for (scope, sender) has a registered waiter."""
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        key = (scope_id, sender_id)
+        with self._inflight_cond:
+            while True:
+                self._prune_stale_inflight_locked()
+                cur = self._inflight_turns.get(key)
+                if cur is None:
+                    return False
+                if cur.waiters:
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._inflight_cond.wait(timeout=remaining)
+
+    def wait_for_inflight_outcome(
+        self,
+        turn: InflightTurn | None,
+        *,
+        timeout_s: float | None = None,
+    ) -> bool:
+        """Wait for the leader outcome; True only when the leader committed a reply."""
+        if turn is None:
+            return False
+        now = time.monotonic()
+        wait_budget = self.inflight_turn_ttl_s if timeout_s is None else max(0.0, float(timeout_s))
+        deadline = now + wait_budget
+        key = (turn.scope_id, turn.sender_id)
+        with self._inflight_cond:
+            while not turn.resolved:
+                now = time.monotonic()
+                ttl_deadline = (
+                    turn.started_at + self.inflight_turn_ttl_s
+                    if self.inflight_turn_ttl_s > 0
+                    else float("inf")
+                )
+                remaining = min(deadline, ttl_deadline) - now
+                if remaining <= 0:
+                    if now >= ttl_deadline:
+                        if self._inflight_turns.get(key) is turn:
+                            self._inflight_turns.pop(key, None)
+                        turn.reply_committed = False
+                        turn.done_reason = "inflight_timeout"
+                        turn.resolved = True
+                    break
+                self._inflight_cond.wait(timeout=remaining)
+            return bool(turn.resolved and turn.reply_committed)
 
     # --------------------------------------------------------- empty-@ fold
     def try_fold_into_empty_mention(

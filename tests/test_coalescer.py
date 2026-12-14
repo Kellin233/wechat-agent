@@ -73,3 +73,104 @@ def test_coalescer_helpers() -> None:
     assert merge_burst_texts(["第一句", "第一句", "第二句"]) == "第一句\n第二句"
     assert stronger_planner_trigger("ambient_bubble", "alias_hit") == "alias_hit"
     assert stronger_planner_trigger("active_dialog", None) is None
+
+
+def test_inflight_same_intent_followup_is_conservative() -> None:
+    from wechat_agent.core.coalescer import is_same_intent_followup
+
+    assert is_same_intent_followup("总结一下", "总结呢")
+    assert is_same_intent_followup("帮我总结一下今天的聊天", "总结呢")
+    assert is_same_intent_followup("总结一下", "总结一下")
+    assert is_same_intent_followup("总结一下", "总结吧")
+
+    # Near-similar but genuinely different requests must not be merged.
+    assert not is_same_intent_followup("帮我分析一下这个项目的风险", "风险")
+    assert not is_same_intent_followup("帮我分析一下这个项目的风险", "项目")
+    assert not is_same_intent_followup("帮我查一下订单", "订单呢")
+    assert not is_same_intent_followup("总结一下今天的聊天", "总结一下明天的聊天")
+    assert not is_same_intent_followup("总结一下今天的重点", "总结明天的重点呢")
+    assert not is_same_intent_followup("总结一下", "帮我查一下明天的天气")
+
+    # Acknowledgements / thanks / presence checks are not duplicate generation requests.
+    for reply in ("好的", "好", "谢谢", "感谢", "嗯", "恩", "哦", "在吗", "人呢", "收到"):
+        assert not is_same_intent_followup("总结一下", reply)
+
+    c = TurnCoalescer()
+    token = c.begin_inflight_turn(
+        scope_id="group:synth-group-22",
+        sender_id="u_synth_22_a",
+        text="总结一下",
+    )
+    assert c.is_same_intent_inflight_followup(
+        scope_id="group:synth-group-22",
+        sender_id="u_synth_22_a",
+        text="总结呢",
+    )
+    assert not c.is_same_intent_inflight_followup(
+        scope_id="group:synth-group-22",
+        sender_id="u_synth_22_b",
+        text="总结呢",
+    )
+    assert not c.is_same_intent_inflight_followup(
+        scope_id="group:other-synth-22",
+        sender_id="u_synth_22_a",
+        text="总结呢",
+    )
+    assert not c.is_same_intent_inflight_followup(
+        scope_id="group:synth-group-22",
+        sender_id="u_synth_22_a",
+        text="帮我查一下明天的天气",
+    )
+    c.finish_inflight_turn(token)
+    assert not c.is_same_intent_inflight_followup(
+        scope_id="group:synth-group-22",
+        sender_id="u_synth_22_a",
+        text="总结呢",
+    )
+
+
+def test_inflight_turn_timeout_and_waiter_outcome_semantics() -> None:
+    c = TurnCoalescer()
+    scope = "group:synth-group-22"
+    turn = c.begin_inflight_turn(
+        scope_id=scope,
+        sender_id="u_synth_22_a",
+        text="总结一下",
+    )
+    assert c.match_inflight_followup(
+        scope_id=scope,
+        sender_id="u_synth_22_a",
+        text="总结呢",
+    ) is turn
+    c.register_inflight_waiter(turn, "task-waiter")
+    c.finish_inflight_turn(turn, reply_committed=False)
+    assert c.wait_for_inflight_outcome(turn, timeout_s=0.0) is False
+
+    # Only an actually committed reply suppresses the waiter.
+    turn2 = c.begin_inflight_turn(
+        scope_id=scope,
+        sender_id="u_synth_22_a",
+        text="总结一下",
+    )
+    c.register_inflight_waiter(turn2, "task-waiter-2")
+    c.finish_inflight_turn(turn2, reply_committed=True)
+    assert c.wait_for_inflight_outcome(turn2, timeout_s=0.0) is True
+
+    # Stale records expire via started_at even if finish was never called.
+    stale = c.begin_inflight_turn(
+        scope_id=scope,
+        sender_id="u_synth_22_a",
+        text="总结一下",
+    )
+    stale.started_at -= c.inflight_turn_ttl_s + 1.0
+    assert not c.is_same_intent_inflight_followup(
+        scope_id=scope,
+        sender_id="u_synth_22_a",
+        text="总结呢",
+    )
+    assert c.match_inflight_followup(
+        scope_id=scope,
+        sender_id="u_synth_22_a",
+        text="总结呢",
+    ) is None
+    assert c._inflight_turns == {}
