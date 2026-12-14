@@ -305,3 +305,63 @@ def test_pack_outbound_items_batches_consecutive_images() -> None:
         batch_images=False,
     )
     assert [it.kind for it in raw] == ["image", "image"]
+
+
+def test_auto_url_emits_configurable_forward_bundle_when_enabled(tmp_path: Path, monkeypatch: Any) -> None:
+    import wechat_agent.core.session as session_mod
+    from wechat_agent.config import AgentConfig
+    from wechat_agent.core.session import SessionRuntime
+    from wechat_agent.core.tools import ToolRegistry
+    from wechat_agent.storage.db import Database
+    from wechat_agent.types import InboundEvent, OutboundItem
+
+    pdir = tmp_path / "personas"
+    pdir.mkdir()
+    (pdir / "assistant.txt").write_text("测试人设", encoding="utf-8")
+
+    cfg = AgentConfig(
+        data_dir=tmp_path / "data",
+        personas_dir=pdir,
+        link_merge_forward=True,
+        link_merge_forward_staging_chat="自定义中转群",
+    )
+    db = Database(cfg.db_path)
+    rt = SessionRuntime(config=cfg, db=db, provider=_VisionCaptureProvider("ok"), registry=ToolRegistry())
+    rt.set_group_enabled("g_link@chatroom", True, display_name="测试群")
+    with db.transaction() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO group_settings (scope_id, conversation_id, auto_url_summary, updated_at) VALUES (?, ?, 1, 1.0)",
+            ("group:g_link@chatroom", "g_link@chatroom"),
+        )
+
+    fake_media = (
+        OutboundItem(kind="image", media_url="/wechat/agent/media/x1.jpg", media_file="x1.jpg"),
+        OutboundItem(kind="image", media_url="/wechat/agent/media/x2.jpg", media_file="x2.jpg"),
+    )
+    monkeypatch.setattr(
+        session_mod,
+        "build_auto_url_reply",
+        lambda **kw: ("📕 小红书标题\n正文", fake_media, {"platform": "xiaohongshu", "url": kw["url"], "text": "📕 小红书标题"}),
+    )
+
+    out = rt.handle_event(
+        InboundEvent(
+            event_id="ev-link-1",
+            conversation_id="g_link@chatroom",
+            is_group=True,
+            sender_id="u1",
+            sender_name="Alice",
+            text="https://www.xiaohongshu.com/discovery/item/abc123",
+            mentioned=False,
+        )
+    )
+    assert out.reason == "auto_url_summary"
+    assert len(out.outbound_ids) == 1
+    cmd = rt.poll_next_outbound(wait_seconds=0.1)
+    assert cmd is not None
+    assert cmd["kind"] == "forward_bundle"
+    payload = json.loads(cmd["text"])
+    assert payload["text"] == "📕 小红书标题\n正文"
+    assert [x["mediaFile"] for x in payload["items"]] == ["x1.jpg", "x2.jpg"]
+    assert payload["stagingChat"] == "自定义中转群"
+    db.close()

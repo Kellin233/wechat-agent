@@ -84,6 +84,8 @@ BRIDGE = required_setting("WECHAT_BRIDGE_URL").rstrip("/")
 TOKEN = required_setting("WECHAT_AGENT_TOKEN")
 TARGET = required_setting("WECHAT_TARGET")
 IMAGE_BATCH_SIZE = max(1, min(9, int(user_setting("WECHAT_IMAGE_BATCH_SIZE", "9") or "9")))
+FORWARD_STAGING_CHAT = user_setting("WECHAT_FORWARD_STAGING_CHAT", "\u6587\u4ef6\u4f20\u8f93\u52a9\u624b").strip()
+FORWARD_ENABLED = user_setting("WECHAT_FORWARD_ENABLED", "1").strip().lower() not in ("0", "false", "off", "no")
 
 _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, MUTEX_NAME)
 if ctypes.windll.kernel32.GetLastError() == 183:
@@ -275,6 +277,291 @@ def send_images_batch_to_open_chat(gui: WeChatGUI, paths: list[Path]) -> dict:
         if idx + chunk_size < len(paths):
             time.sleep(0.8)
     return {"status": "success", "message": f"image_batch_sent:{len(paths)}_in_{sent_chunks}_paste"}
+
+
+def _exit_multiselect_if_open(uia) -> None:
+    """Cleanly exit WeChat 4.2 multi-select mode if the bottom toolbar is still visible."""
+    try:
+        from wechatauto import uia_driver
+
+        win = getattr(uia, "_win", None)
+        if win is None:
+            return
+        cancel_btn = uia_driver._find_by(
+            win,
+            lambda c: (c.Name or "").strip() == "\u53d6\u6d88\u591a\u9009"
+            and (c.ClassName or "") == "mmui::XButton",
+            max_depth=22,
+        )
+        if cancel_btn is not None:
+            br = cancel_btn.BoundingRectangle
+            uia._click_at(int((br.left + br.right) // 2), int((br.top + br.bottom) // 2))
+            time.sleep(0.35)
+    except Exception:
+        pass
+
+
+def merge_forward_via_staging(
+    gui: WeChatGUI,
+    db: WeChatDB,
+    *,
+    staging_chat: str,
+    target_candidates: list[str],
+    bundle_text: str,
+    local_imgs: list[Path],
+) -> dict:
+    """Send text + batched images to a configurable staging chat, then multi-select & merge-forward to target.
+
+    `staging_chat` is fully configurable (default: 文件传输助手; can be switched to any
+    dedicated staging group via WECHAT_FORWARD_STAGING_CHAT or AGENT_FORWARD_STAGING_CHAT).
+    """
+    staging_name = (staging_chat or "").strip()
+    if not staging_name:
+        return {"status": "error", "message": "staging_chat_empty"}
+    expected_msgs = (1 if bundle_text else 0) + len(local_imgs)
+    if expected_msgs < 2:
+        return {"status": "error", "message": "bundle_too_small_for_merge"}
+
+    uia = gui._get_uia()
+    if uia is None or not uia.ensure_window():
+        return {"status": "error", "message": "uia_window_unavailable"}
+
+    from wechatauto import uia_driver
+    from wechatauto.forward import FWD_TITLE, ForwardOps
+
+    # Resolve staging DB username (if available) so we can wait accurately for all sent rows
+    staging_conv_id = ""
+    if staging_name in ("\u6587\u4ef6\u4f20\u8f93\u52a9\u624b", "filehelper"):
+        staging_conv_id = "filehelper"
+    else:
+        try:
+            if hasattr(db, "username_by_nickname"):
+                staging_conv_id = str(db.username_by_nickname(staging_name) or "")
+            if not staging_conv_id:
+                hits = db.search_contact(staging_name) or []
+                if hits:
+                    staging_conv_id = str(hits[0].get("username") or "")
+        except Exception:
+            staging_conv_id = ""
+
+    staging_before_seq = 0
+    if staging_conv_id:
+        try:
+            st_rows = db.get_messages(staging_conv_id, limit=1)
+            staging_before_seq = int(st_rows[0].get("sort_seq") or 0) if st_rows else 0
+        except Exception:
+            staging_before_seq = 0
+
+    ops = ForwardOps(uia=uia, db=db)
+    ops.close_dialog()
+    _exit_multiselect_if_open(uia)
+
+    # 1. Open staging chat
+    if not uia.open_chat(staging_name):
+        if not gui.open_chat(staging_name):
+            return {"status": "error", "message": f"staging_open_failed:{staging_name}"}
+    time.sleep(0.45)
+
+    # 2. Send caption text + batched images into staging chat
+    if bundle_text:
+        resp_txt = gui.send_msg(bundle_text, who=None, verify=False)
+        txt_ok = (
+            isinstance(resp_txt, dict)
+            and str(resp_txt.get("status") or "").lower() in ("success", "ok", "\u6210\u529f")
+        ) or (not isinstance(resp_txt, dict) and bool(resp_txt))
+        if not txt_ok:
+            return {"status": "error", "message": "staging_send_text_failed"}
+        time.sleep(0.45)
+
+    if local_imgs:
+        resp_imgs = send_images_batch_to_open_chat(gui, local_imgs)
+        if not (
+            isinstance(resp_imgs, dict)
+            and str(resp_imgs.get("status") or "").lower() in ("success", "ok", "\u6210\u529f")
+        ):
+            return {"status": "error", "message": "staging_send_images_failed"}
+
+    # Wait for staging messages to settle in DB & UI
+    if staging_conv_id:
+        settle_deadline = time.time() + max(5.0, min(14.0, 1.0 * expected_msgs))
+        while time.time() < settle_deadline:
+            try:
+                recent = db.get_messages(staging_conv_id, limit=expected_msgs + 6)
+                new_cnt = sum(
+                    1
+                    for r in recent
+                    if int(r.get("sort_seq") or 0) > staging_before_seq
+                )
+                if new_cnt >= expected_msgs:
+                    break
+            except Exception:
+                break
+            time.sleep(0.35)
+    time.sleep(0.7)
+
+    try:
+        # 3. Right-click latest message -> click 多选
+        uia.scroll_message_list_to_bottom()
+        time.sleep(0.35)
+        pt = uia._right_click_latest_row()
+        if pt is None:
+            return {"status": "error", "message": "staging_right_click_failed"}
+        ms_item = uia._uia_find_menu_item("\u591a\u9009")
+        if ms_item is None:
+            return {"status": "error", "message": "multiselect_menu_not_found"}
+        mr = ms_item.BoundingRectangle
+        uia._click_at(int((mr.left + mr.right) // 2), int((mr.top + mr.bottom) // 2))
+        time.sleep(0.7)
+
+        win = uia._win
+        toolbar = uia_driver._find_by(
+            win,
+            lambda c: (c.ClassName or "") == "mmui::MultiSelectToolBar",
+            max_depth=22,
+        )
+        if toolbar is None:
+            return {"status": "error", "message": "multiselect_toolbar_not_found"}
+
+        # 4. Check the latest `expected_msgs` message rows (bottom-most is auto-checked by 多选)
+        def _visible_chat_rows():
+            lst = uia._message_list(win)
+            if lst is None:
+                return None, []
+            lbr = lst.BoundingRectangle
+            out = []
+            for ch in lst.GetChildren():
+                try:
+                    cn = (ch.ClassName or "").strip()
+                    if not cn.startswith("mmui::Chat"):
+                        continue
+                    if cn in ("mmui::ChatItemView", "mmui::ChatSystemInfoItemView"):
+                        continue
+                    br = ch.BoundingRectangle
+                    if br.bottom - br.top < 36:
+                        continue
+                    cy = (br.top + br.bottom) // 2
+                    if cy < lbr.top + 8 or cy > lbr.bottom - 8:
+                        continue
+                    out.append((br.bottom, ch, br))
+                except Exception:
+                    continue
+            out.sort(key=lambda t: t[0], reverse=True)
+            return lbr, out
+
+        def _row_id(ch, br) -> tuple:
+            try:
+                rid = tuple(ch.GetRuntimeId() or ())
+                if rid:
+                    return rid
+            except Exception:
+                pass
+            return (ch.ClassName or "", (ch.Name or "")[:40], int(br.bottom - br.top))
+
+        selected_rids: set[tuple] = set()
+        lbr, vis = _visible_chat_rows()
+        if vis:
+            # Bottom-most row is already checked upon entering 多选
+            selected_rids.add(_row_id(vis[0][1], vis[0][2]))
+
+        stagnant = 0
+        for _step in range(25):
+            if len(selected_rids) >= expected_msgs:
+                break
+            lbr, vis = _visible_chat_rows()
+            if lbr is None:
+                break
+            added_this_pass = 0
+            for _bot, ch, br in vis:
+                rid = _row_id(ch, br)
+                if rid in selected_rids:
+                    continue
+                # Click row's left checkbox area in multi-select mode
+                click_x = int(br.left + 22)
+                click_y = int((br.top + br.bottom) // 2)
+                uia._click_at(click_x, click_y)
+                time.sleep(0.16)
+                selected_rids.add(rid)
+                added_this_pass += 1
+                if len(selected_rids) >= expected_msgs:
+                    break
+            if len(selected_rids) >= expected_msgs:
+                break
+            if added_this_pass == 0:
+                stagnant += 1
+                if stagnant >= 3:
+                    break
+            else:
+                stagnant = 0
+            # Scroll up smoothly to reveal earlier images/caption of this bundle
+            cx = int((lbr.left + lbr.right) // 2)
+            cy = int((lbr.top + lbr.bottom) // 2)
+            uia._set_cursor(cx, cy)
+            time.sleep(0.1)
+            try:
+                gui.wx_wheel(4)
+            except Exception:
+                ctypes.windll.user32.mouse_event(0x0800, 0, 0, 480, 0)
+            time.sleep(0.45)
+
+        if len(selected_rids) < 2:
+            return {"status": "error", "message": f"multiselect_too_few:{len(selected_rids)}"}
+
+        # 5. Click 合并转发 in MultiSelectToolBar
+        merge_btn = uia_driver._find_by(
+            toolbar,
+            lambda c: (c.Name or "").strip() == "\u5408\u5e76\u8f6c\u53d1"
+            and (c.ClassName or "") == "mmui::MultiSelectToolIButtonTexttem",
+            max_depth=8,
+        )
+        if merge_btn is None:
+            merge_btn = uia_driver._find_by(
+                win,
+                lambda c: (c.Name or "").strip() == "\u5408\u5e76\u8f6c\u53d1",
+                max_depth=22,
+            )
+        if merge_btn is None:
+            return {"status": "error", "message": "merge_forward_btn_not_found"}
+        mbr = merge_btn.BoundingRectangle
+        uia._click_at(int((mbr.left + mbr.right) // 2), int((mbr.top + mbr.bottom) // 2))
+
+        # 6. Wait for 微信发送给 picker, select target group, and click 发送
+        _h, picker_win = ops._wait_window(FWD_TITLE)
+        if picker_win is None:
+            return {"status": "error", "message": "forward_picker_not_opened"}
+
+        picked_target = ""
+        last_sel_err = "no_target_candidate"
+        seen_cands: set[str] = set()
+        for raw_cand in target_candidates:
+            cand = (raw_cand or "").strip()
+            if not cand or cand in seen_cands:
+                continue
+            seen_cands.add(cand)
+            sel_res = ops.select_one(cand)
+            if sel_res.get("ok"):
+                picked_target = cand
+                break
+            last_sel_err = str(sel_res.get("reason") or "select_failed")
+
+        if not picked_target:
+            return {"status": "error", "message": f"forward_target_not_found:{last_sel_err}"}
+
+        send_res = ops.send(expect=1)
+        if not send_res.get("ok"):
+            return {"status": "error", "message": f"forward_send_failed:{send_res.get('reason')}"}
+
+        return {
+            "status": "success",
+            "message": f"merge_forwarded:{len(selected_rids)}_msgs_to_{picked_target}",
+        }
+    except Exception as exc:
+        return {"status": "error", "message": f"merge_forward_exc:{exc!r}"}
+    finally:
+        try:
+            ops.close_dialog()
+        except Exception:
+            pass
+        _exit_multiselect_if_open(uia)
 
 
 def prepare_upload_image(path: Path) -> tuple[str, str]:
@@ -1198,6 +1485,10 @@ def main() -> None:
                                 rtype = str(row.get("type") or "")
                                 if rtype in ("\u6587\u4ef6/\u94fe\u63a5/\u5361\u7247", "\u6587\u4ef6"):
                                     matched_n += 1
+                            elif expected_kind == "forward":
+                                rtype = str(row.get("type") or "")
+                                if rtype in ("\u6587\u4ef6/\u94fe\u63a5/\u5361\u7247", "\u804a\u5929\u8bb0\u5f55"):
+                                    matched_n += 1
                             else:
                                 raw_c = str(row.get("content") or "")
                                 _, stripped_c = split_group_content(raw_c)
@@ -1323,7 +1614,90 @@ def main() -> None:
                 is_group_conv = conversation_id.endswith("@chatroom")
 
                 if is_group_conv:
-                    if kind == "image_batch":
+                    if kind == "forward_bundle":
+                        try:
+                            bundle_obj = json.loads(text) if text else {}
+                        except Exception:
+                            bundle_obj = {}
+                        bundle_text = str(bundle_obj.get("text") or "").strip()
+                        bundle_items = list(bundle_obj.get("items") or [])
+                        staging_chat = (
+                            str(bundle_obj.get("stagingChat") or "").strip()
+                            or FORWARD_STAGING_CHAT
+                        )
+                        local_imgs = download_media_batch(bundle_items) if bundle_items else []
+                        target_cands: list[str] = []
+                        with groups_lock:
+                            g_nm = group_names.get(conversation_id) or ""
+                            ui_t = group_ui_title.get(conversation_id) or ""
+                        for c in (
+                            g_nm,
+                            re.sub(r"\s*[(\uff08]\d+[)\uff09]\s*$", "", ui_t).strip(),
+                            ui_t,
+                            display_name,
+                        ):
+                            if c and not c.endswith("@chatroom") and c not in target_cands:
+                                target_cands.append(c)
+
+                        merge_ok = False
+                        if FORWARD_ENABLED and staging_chat and (1 if bundle_text else 0) + len(local_imgs) >= 2:
+                            with gui_lock:
+                                gui_inst = get_gui()
+                                response = merge_forward_via_staging(
+                                    gui_inst,
+                                    db,
+                                    staging_chat=staging_chat,
+                                    target_candidates=target_cands,
+                                    bundle_text=bundle_text,
+                                    local_imgs=local_imgs,
+                                )
+                            if _is_ok(response) and _verify_in_db("forward", "", timeout_s=8.0):
+                                response = {"status": "success", "message": "group_forward_bundle_verified"}
+                                merge_ok = True
+                            else:
+                                print(
+                                    "[outbound:forward-fallback]",
+                                    command_id,
+                                    repr(response),
+                                    flush=True,
+                                )
+
+                        if not merge_ok:
+                            # Automatic fallback: send text + batched original images directly to target group
+                            with gui_lock:
+                                gui_inst = get_gui()
+                                if _open_group_ui(gui_inst):
+                                    ok_fb = True
+                                    if bundle_text:
+                                        r_t = gui_inst.send_msg(bundle_text, who=None, verify=False)
+                                        ok_fb = ok_fb and _is_ok(r_t)
+                                        time.sleep(0.35)
+                                    if ok_fb and local_imgs:
+                                        r_i = send_images_batch_to_open_chat(gui_inst, local_imgs)
+                                        ok_fb = ok_fb and _is_ok(r_i)
+                                    response = (
+                                        {"status": "success", "message": "group_forward_fallback_sent"}
+                                        if ok_fb
+                                        else {"status": "error", "message": "group_forward_fallback_failed"}
+                                    )
+                                else:
+                                    response = {"status": "error", "message": "group_chat_open_failed"}
+                            if _is_ok(response):
+                                verified_fb = (
+                                    _verify_in_db(
+                                        "image",
+                                        "",
+                                        timeout_s=max(6.0, min(18.0, 1.2 * len(local_imgs))),
+                                        expected_count=len(local_imgs),
+                                    )
+                                    if local_imgs
+                                    else _verify_in_db("text", bundle_text, timeout_s=5.0)
+                                )
+                                if verified_fb:
+                                    response = {"status": "success", "message": "group_forward_fallback_verified"}
+                                else:
+                                    response = {"status": "error", "message": "group_forward_fallback_unverified"}
+                    elif kind == "image_batch":
                         try:
                             batch_obj = json.loads(text) if text else {}
                             batch_items = list(batch_obj.get("items") or [])

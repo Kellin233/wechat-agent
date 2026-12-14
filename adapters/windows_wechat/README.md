@@ -10,6 +10,7 @@ Windows 10/11 desktop bridge client that connects WeChat PC (via `wechatauto`) t
 - Share card / appmsg XML parsing (Xiaohongshu, Bilibili, quote replies, forwarded logs)
 - Durable delivery journal (`DeliveryJournal`) with idempotent ACK retries
 - Tuned `wechatauto.rhythm` (`fast` profile, `24 sends / 60s`) preserving human-like mouse curves and keystroke jitter
+- Safe file attachment delivery (`send_file`), multi-image clipboard batching (`WECHAT_IMAGE_BATCH_SIZE=9`), and configurable staging-chat merge-forward (`WECHAT_FORWARD_STAGING_CHAT`, default `文件传输助手`, with automatic fallback to direct batched delivery)
 
 ## Setup (Windows)
 
@@ -20,6 +21,10 @@ python -m venv .venv
 $env:WECHAT_BRIDGE_URL  = "http://<your-server-ip>:8787"
 $env:WECHAT_AGENT_TOKEN = "your-shared-secret-token"
 $env:WECHAT_TARGET      = "wxid_your_admin_wechat_id"
+# Optional:
+$env:WECHAT_IMAGE_BATCH_SIZE      = "9"
+$env:WECHAT_FORWARD_ENABLED       = "1"
+$env:WECHAT_FORWARD_STAGING_CHAT  = "文件传输助手"
 
 .\.venv\Scripts\python adapter.py
 ```

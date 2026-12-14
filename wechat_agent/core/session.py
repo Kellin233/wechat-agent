@@ -1714,10 +1714,32 @@ class SessionRuntime:
                         )
                     if share_rec is not None:
                         save_last_share(self.db, scope.scope_id, share_rec)
-                    items_to_send = (
-                        ((OutboundItem(kind="text", text=summary_text),) if summary_text else ())
-                        + media_items
-                    )
+                    if (
+                        scope.scope_type == "group"
+                        and self.config.link_merge_forward
+                        and media_items
+                    ):
+                        bundle_payload: dict[str, Any] = {
+                            "text": summary_text,
+                            "items": [
+                                {"mediaUrl": it.media_url, "mediaFile": it.media_file}
+                                for it in media_items
+                                if it.media_url
+                            ],
+                        }
+                        if self.config.link_merge_forward_staging_chat:
+                            bundle_payload["stagingChat"] = self.config.link_merge_forward_staging_chat
+                        items_to_send: tuple[OutboundItem, ...] = (
+                            OutboundItem(
+                                kind="forward_bundle",
+                                text=json.dumps(bundle_payload, ensure_ascii=False),
+                            ),
+                        )
+                    else:
+                        items_to_send = (
+                            ((OutboundItem(kind="text", text=summary_text),) if summary_text else ())
+                            + media_items
+                        )
                     with self.db.transaction() as conn:
                         out_ids = self._enqueue_outbound_in_tx(
                             conn,
