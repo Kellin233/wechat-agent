@@ -1166,18 +1166,18 @@ def parse_appmsg_xml(xml_text: str, *, db: WeChatDB | None = None, conv_id: str 
         refer_svrid = _xml_text(appmsg, "refermsg/svrid") or _fallback("svrid")
         refer_ct = _xml_text(appmsg, "refermsg/createtime") or _fallback("createtime")
         refer_content = _xml_text(appmsg, "refermsg/content") or _fallback("content")
-        # If quoting a forwarded chat log whose refermsg stub lacks <recorditem>, look up original full XML in DB!
+        # When quoting a forwarded chat log, <refermsg><content> often strips inner <recordxml>
+        # or omits <recorditem>; always prefer the richer original XML from WeChatDB when available.
         if (
             db is not None
             and conv_id
             and (refer_svrid or refer_ct)
             and ("<type>19</type>" in refer_content or "<type>40</type>" in refer_content)
-            and "<recorditem" not in refer_content
         ):
             full_ref = _lookup_full_record_by_svrid(
                 db, conv_id, refer_svrid, refer_createtime=refer_ct
             )
-            if full_ref:
+            if full_ref and len(full_ref) > len(refer_content):
                 refer_content = full_ref
         if "<msg" in refer_content or "<appmsg" in refer_content:
             refer_content = parse_appmsg_xml(refer_content) or "[引用卡片]"
