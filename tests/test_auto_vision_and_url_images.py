@@ -222,3 +222,48 @@ def test_parse_twitter_rich_extracts_text_quote_and_images(tmp_path: Path, monke
         assert len(cache_rec["image_paths"]) == 1
 
     assert MAX_HISTORY_CHARS == 20000
+
+
+def test_parse_xiaohongshu_rich_sends_individual_original_images(tmp_path: Path, monkeypatch: Any) -> None:
+    import wechat_agent.tools.web as web_mod
+
+    state = {
+        "noteData": {
+            "data": {
+                "noteData": {
+                    "title": "水果合集",
+                    "desc": "三种好吃水果",
+                    "type": "normal",
+                    "user": {"nickName": "测试博主"},
+                    "interactInfo": {"likedCount": 120, "collectedCount": 40, "commentCount": 15},
+                    "imageList": [
+                        {"url": "https://img.example.com/1.jpg"},
+                        {"url": "https://img.example.com/2.jpg"},
+                        {"url": "https://img.example.com/3.jpg"},
+                    ],
+                }
+            }
+        }
+    }
+    html_doc = f"<script>window.__INITIAL_STATE__={json.dumps(state)}</script>".encode("utf-8")
+    monkeypatch.setattr(
+        web_mod,
+        "_fetch_with_per_hop_ssrf_guard",
+        lambda url, **kw: (url, "text/html", html_doc),
+    )
+    png_1x1 = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00"
+        b"\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    monkeypatch.setattr(web_mod, "_download_image_bytes", lambda url, **kw: png_1x1)
+
+    parsed = web_mod.parse_xiaohongshu_rich("https://www.xiaohongshu.com/discovery/item/demo", tmp_path)
+    assert parsed is not None
+    text, media, rec = parsed
+    assert len(media) == 3
+    assert len(rec["image_paths"]) == 3
+    assert "全部 3 张原图" in text
+    assert "拼成" not in text
+    for item in media:
+        assert (tmp_path / item.media_file).is_file()

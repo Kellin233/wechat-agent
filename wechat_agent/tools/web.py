@@ -14,6 +14,7 @@ import re
 import socket
 import time
 import urllib.parse
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -489,8 +490,58 @@ def _stitch_images_to_sheets(
     return saved_paths
 
 
+def _save_original_images(
+    raw_images: list[bytes],
+    output_dir: Path,
+    *,
+    prefix: str = "img",
+    max_side: int = 1920,
+) -> list[Path]:
+    """Save each downloaded image individually as an RGB JPEG (or raw fallback) without stitching."""
+    if not raw_images:
+        return []
+    output_dir.mkdir(parents=True, exist_ok=True)
+    stamp = f"{int(time.time())}_{uuid.uuid4().hex[:6]}"
+    saved: list[Path] = []
+    try:
+        from PIL import Image, ImageOps  # type: ignore
+    except Exception:
+        Image = None  # type: ignore
+        ImageOps = None  # type: ignore
+
+    for idx, raw in enumerate(raw_images, start=1):
+        if not raw:
+            continue
+        out = output_dir / f"{prefix}_{stamp}_{idx}.jpg"
+        if Image is not None:
+            try:
+                im = Image.open(io.BytesIO(raw))
+                if ImageOps is not None:
+                    im = ImageOps.exif_transpose(im)
+                if im.mode in ("RGBA", "LA", "P"):
+                    bg = Image.new("RGB", im.size, (255, 255, 255))
+                    rgba = im.convert("RGBA")
+                    bg.paste(rgba, mask=rgba.split()[-1])
+                    im = bg
+                elif im.mode != "RGB":
+                    im = im.convert("RGB")
+                if max(im.size) > max_side:
+                    im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+                im.save(out, format="JPEG", quality=90, optimize=True)
+                saved.append(out)
+                continue
+            except Exception:
+                pass
+        # Fallback if Pillow unavailable or decode failed on valid raw JPEG/PNG bytes
+        if raw.startswith(b"\x89PNG"):
+            out = output_dir / f"{prefix}_{stamp}_{idx}.png"
+        out.write_bytes(raw)
+        saved.append(out)
+    return saved
+
+
 def parse_xiaohongshu_rich(url: str, media_dir: Path) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None:
-    """Parse Xiaohongshu / Rednote post into Mode A original text + stitched HD images."""
+    """Parse Xiaohongshu / Rednote post into Mode A original text + individual original images."""
     headers = {
         "User-Agent": _MOBILE_UA,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -550,10 +601,10 @@ def parse_xiaohongshu_rich(url: str, media_dir: Path) -> tuple[str, tuple[Outbou
         if b:
             raw_imgs.append(b)
 
-    sheet_paths = _stitch_images_to_sheets(raw_imgs, media_dir, prefix="xhs", per_sheet=6) if raw_imgs else []
+    img_paths = _save_original_images(raw_imgs, media_dir, prefix="xhs") if raw_imgs else []
     outbound_media = tuple(
         OutboundItem(kind="image", text="", media_url=f"/wechat/agent/media/{p.name}", media_file=p.name)
-        for p in sheet_paths
+        for p in img_paths
     )
 
     lines = [f"📕 小红书 · {author}（👍{likes} ｜ ⭐{collects} ｜ 💬{comments}）"]
@@ -563,8 +614,11 @@ def parse_xiaohongshu_rich(url: str, media_dir: Path) -> tuple[str, tuple[Outbou
         lines.append(desc[:1000])
     if video_url:
         lines.append(f"🎬 视频直链：{video_url}")
-    if sheet_paths:
-        extra_note = f"已拼成 {len(sheet_paths)} 张高清图发出" if len(raw_imgs) > 1 else "已发出原图"
+    if img_paths:
+        if len(img_urls) > len(img_paths):
+            extra_note = f"已发出前 {len(img_paths)} 张原图"
+        else:
+            extra_note = f"已发出全部 {len(img_paths)} 张原图"
         lines.append(f"🖼️ 共 {len(img_urls)} 张配图（{extra_note}；想看文字要点可直接说「可莉总结一下刚才那篇小红书」）")
     text = "\n".join(lines)
 
@@ -574,7 +628,7 @@ def parse_xiaohongshu_rich(url: str, media_dir: Path) -> tuple[str, tuple[Outbou
         "author": author,
         "url": final_url,
         "text": text,
-        "image_paths": [str(p) for p in sheet_paths],
+        "image_paths": [str(p) for p in img_paths],
         "ts": time.time(),
     }
     return text, outbound_media, cache_record
@@ -718,10 +772,10 @@ def parse_twitter_rich(
         if b:
             raw_imgs.append(b)
 
-    sheets = _stitch_images_to_sheets(raw_imgs, media_dir, prefix="xpost", per_sheet=4) if raw_imgs else []
+    img_paths = _save_original_images(raw_imgs, media_dir, prefix="xpost") if raw_imgs else []
     outbound_media = tuple(
         OutboundItem(kind="image", media_url=f"/wechat/agent/media/{p.name}", media_file=p.name)
-        for p in sheets[:2]
+        for p in img_paths
     )
 
     stats = (
@@ -730,15 +784,15 @@ def parse_twitter_rich(
         f"💬 {_fmt_count(tweet.get('replies'))}"
     )
     meta_lines = [f"🐦 X/Twitter | {author}", body or "（纯图/视频推文）", stats]
-    if raw_imgs:
-        meta_lines.append(f"🖼️ 已抓取 {len(raw_imgs)} 张推文配图")
+    if img_paths:
+        meta_lines.append(f"🖼️ 已发出 {len(img_paths)} 张推文原图")
     meta_text = "\n".join(meta_lines)
     cache_rec = {
         "platform": "x",
         "url": url,
         "title": f"X推文 - {author}",
         "text": meta_text,
-        "image_paths": [str(p) for p in sheets],
+        "image_paths": [str(p) for p in img_paths],
         "saved_at": time.time(),
     }
     return meta_text, outbound_media, cache_rec
