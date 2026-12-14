@@ -34,6 +34,11 @@ from wechat_agent.core.heartflow import (
     HeartflowEngine,
     is_pure_emoji_text,
 )
+from wechat_agent.core.ingress import (
+    BotIdentityRegistry,
+    matches_bot_display_name,
+    strip_bot_mentions,
+)
 from wechat_agent.core.loop import AgentLoop, ToolCallTrace, TraceSink
 from wechat_agent.core.planner import PlannerDecision, PlannerTrigger, ReplyPlanner
 from wechat_agent.core.preprocess import (
@@ -103,21 +108,7 @@ def _stronger_planner_trigger(
 ) -> PlannerTrigger | None:
     return a if _PLANNER_TRIGGER_RANK.get(a, 99) <= _PLANNER_TRIGGER_RANK.get(b, 99) else b
 
-_BOT_NICK_SUFFIX_CHARS = frozenset("（([【-_|｜· ")
-
-
-def _matches_bot_display_name(candidate: str, bot_names: set[str]) -> bool:
-    """Match exact bot name or decorated group nickname like `原神派蒙（升级中）`."""
-    c = (candidate or "").strip().lower()
-    if not c or not bot_names:
-        return False
-    if c in bot_names:
-        return True
-    for base in bot_names:
-        if len(base) >= 2 and c.startswith(base) and c[len(base)] in _BOT_NICK_SUFFIX_CHARS:
-            return True
-    return False
-
+_matches_bot_display_name = matches_bot_display_name
 
 _DISMISS_DIALOG_RE = re.compile(r"^(?:没事了|退下吧?|闭嘴|好了没事|拜拜|先不用了|安静)[。！!~～\s]*$")
 _BLIND_MEDIA_PLACEHOLDER_RE = re.compile(
@@ -334,6 +325,7 @@ class SessionRuntime:
         # Dedicated pure-empty-@ debounce state (independent of global burst settings)
         self._empty_mention_cond = threading.Condition()
         self._empty_mention_buffers: dict[tuple[str, str], _EmptyMentionBuffer] = {}
+        self.bot_identity = BotIdentityRegistry()
         self._self_nick: str = ""
         # Round-robin cursor so groups beyond `consolidation_max_groups` are not starved.
         self._consolidation_cursor: int = 0
@@ -455,6 +447,7 @@ class SessionRuntime:
     ) -> dict[str, Any]:
         if self_nick:
             self._self_nick = self_nick.strip()
+            self.bot_identity.global_nick = self._self_nick
         now = time.time()
         with self.db.transaction() as conn:
             for g in groups:
@@ -464,6 +457,9 @@ class SessionRuntime:
                 name = str(g.get("name") or cid).strip()
                 mc = int(g.get("memberCount") or 0)
                 sid = Scope.make_id("group", cid)
+                self_g_nick = str(g.get("selfGroupNick") or "").strip()
+                if self_g_nick:
+                    self.bot_identity.set_group_nick(sid, self_g_nick)
                 conn.execute(
                     """
                     INSERT INTO scopes
@@ -529,19 +525,27 @@ class SessionRuntime:
             "reclaimed": reclaimed,
         }
 
-    def _strip_mention(self, text: str) -> str:
-        s = text.strip()
-        if self._self_nick:
-            # Strip both exact `@self_nick` and decorated group nicknames like `@原神派蒙（升级中）`
-            # or `@原神派蒙 (维护中)` up to WeChat's `\u2005` / whitespace separator, without touching
-            # mentions of other group members.
-            escaped = re.escape(self._self_nick)
-            s = re.sub(
-                rf"@{escaped}(?:\s*[（(\[【][^）)\]】\n]{{0,24}}[）)\]】])?[^\s\u2005]*[\u2005\s]*",
-                "",
-                s,
-            ).strip()
-        return s
+    def _strip_mention(
+        self,
+        text: str,
+        *,
+        scope_id: str = "",
+        bot_group_nick: str = "",
+        mentioned: bool = False,
+        mentioned_other_ids: Sequence[str] = (),
+    ) -> str:
+        if self._self_nick and self.bot_identity.global_nick != self._self_nick:
+            self.bot_identity.global_nick = self._self_nick
+        names = self.bot_identity.names_for_scope(
+            scope_id,
+            event_bot_group_nick=bot_group_nick,
+        )
+        return strip_bot_mentions(
+            text,
+            bot_names=names,
+            mentioned=mentioned,
+            mentioned_other_ids=mentioned_other_ids,
+        )
 
     def _group_settings(self, scope_id: str) -> dict[str, Any]:
         with self.db.read() as conn:
@@ -1054,11 +1058,13 @@ class SessionRuntime:
                 and (parsed.msg_type == "quote" or raw_msg_type == "legacy_text")
             ):
                 persona_aliases_q, _ = load_persona_meta(self.config.personas_dir, persona)
-                bot_quote_names = {
-                    n.strip().lower()
-                    for n in (self._self_nick, *persona_aliases_q)
-                    if n and n.strip()
-                }
+                bot_quote_names = set(
+                    self.bot_identity.names_for_scope(
+                        scope.scope_id,
+                        persona_aliases=persona_aliases_q,
+                        event_bot_group_nick=event.bot_group_nick,
+                    )
+                )
                 if bot_quote_names:
                     if parsed.refer_sender_name and _matches_bot_display_name(
                         parsed.refer_sender_name, bot_quote_names
@@ -1191,7 +1197,13 @@ class SessionRuntime:
                     )
 
             clean_text = (
-                self._strip_mention(normalized_event_text)
+                self._strip_mention(
+                    normalized_event_text,
+                    scope_id=scope.scope_id,
+                    bot_group_nick=event.bot_group_nick,
+                    mentioned=event.mentioned,
+                    mentioned_other_ids=event.mentioned_user_ids,
+                )
                 if scope.scope_type == "group"
                 else normalized_event_text.strip()
             )

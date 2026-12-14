@@ -447,6 +447,8 @@ def collect_groups(
                 "name": display,
                 "memberCount": mc,
             }
+            if self_username and self_username in m_map:
+                entry["selfGroupNick"] = m_map[self_username][:40]
             if include_roster and members_payload:
                 entry["members"] = members_payload
             groups_map[cid] = entry
@@ -847,16 +849,23 @@ def main() -> None:
                     if self_username and sender_wxid == self_username:
                         continue
 
-                    mentioned = bool(
-                        self_nick
-                        and (f"@{self_nick}" in clean_text)
-                    )
+                    bot_group_nick = (m_map.get(self_username) or "").strip() if self_username else ""
+                    bot_mention_names = [
+                        n
+                        for n in (
+                            bot_group_nick,
+                            self_nick,
+                            *(m_aliases.get(self_username) or () if self_username else ()),
+                        )
+                        if n
+                    ]
+                    mentioned = any(f"@{bn}" in clean_text for bn in bot_mention_names)
                     mentioned_uids = _resolve_mentioned_user_ids(
                         clean_text,
                         m_map,
                         member_aliases=m_aliases,
                         self_username=self_username,
-                        self_nick=self_nick,
+                        self_nick=bot_group_nick or self_nick,
                     )
                     payload = {
                         "eventId": event_id,
@@ -869,6 +878,7 @@ def main() -> None:
                         "senderAliases": sender_aliases,
                         "mentioned": mentioned,
                         "mentionedUserIds": mentioned_uids,
+                        "botGroupNick": bot_group_nick,
                         "serverMsgId": server_msg_id,
                         "sourceTime": source_time,
                         "ingestMode": "live",

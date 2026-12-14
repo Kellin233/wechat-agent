@@ -403,6 +403,7 @@ def make_http_server(
                     raw_msg_type=str(body.get("rawMsgType") or ("legacy_text" if not raw_payload else "")).strip(),
                     raw_payload=raw_payload,
                     account_id=str(body.get("accountId") or "").strip(),
+                    bot_group_nick=str(body.get("botGroupNick") or "").strip(),
                 )
 
                 # Process asynchronously so HTTP POST returns immediately to the Windows adapter

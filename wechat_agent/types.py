@@ -94,6 +94,8 @@ class InboundEvent:
     raw_msg_type: str = ""
     raw_payload: str = ""
     account_id: str = ""
+    # Optional per-group bot nickname reported directly by the platform adapter
+    bot_group_nick: str = ""
 
 
 @dataclass(frozen=True)
