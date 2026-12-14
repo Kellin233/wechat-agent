@@ -365,3 +365,99 @@ def test_auto_url_emits_configurable_forward_bundle_when_enabled(tmp_path: Path,
     assert [x["mediaFile"] for x in payload["items"]] == ["x1.jpg", "x2.jpg"]
     assert payload["stagingChat"] == "自定义中转群"
     db.close()
+
+
+def test_parse_twitter_rich_downloads_video_and_falls_back_on_oversize(tmp_path: Path, monkeypatch: Any) -> None:
+    import wechat_agent.tools.web as web_mod
+
+    fx_payload = {
+        "tweet": {
+            "text": "Watch this demo!",
+            "likes": 500,
+            "retweets": 20,
+            "replies": 5,
+            "author": {"name": "VideoCreator", "screen_name": "vc"},
+            "media": {
+                "videos": [
+                    {
+                        "url": "https://video.twimg.com/hd_1080p.mp4",
+                        "thumbnail_url": "https://pbs.twimg.com/thumb.jpg",
+                        "formats": [
+                            {"url": "https://video.twimg.com/hd_1080p.mp4", "bitrate": 2176000, "container": "mp4"},
+                            {"url": "https://video.twimg.com/sd_480p.mp4", "bitrate": 832000, "container": "mp4"},
+                        ],
+                    }
+                ]
+            },
+        }
+    }
+    monkeypatch.setattr(
+        web_mod,
+        "_fetch_with_per_hop_ssrf_guard",
+        lambda url, **kw: (url, "application/json", json.dumps(fx_payload).encode("utf-8")),
+    )
+
+    tried_urls: list[str] = []
+
+    def fake_download_video(url: str, media_dir: Path, **kw: Any) -> tuple[Path | None, str]:
+        tried_urls.append(url)
+        if "1080p" in url:
+            return None, "too_large"
+        p = media_dir / "xvid_demo.mp4"
+        p.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"0" * 16384)
+        return p, ""
+
+    monkeypatch.setattr(web_mod, "_download_video_to_file", fake_download_video)
+    parsed = web_mod.parse_twitter_rich(
+        "https://x.com/vc/status/999888777", tmp_path, max_video_bytes=10 * 1024 * 1024
+    )
+    assert parsed is not None
+    meta_text, outbound_media, _rec = parsed
+    # Highest bitrate tried first, stepped down to 480p when 1080p was too_large!
+    assert tried_urls == [
+        "https://video.twimg.com/hd_1080p.mp4",
+        "https://video.twimg.com/sd_480p.mp4",
+    ]
+    assert len(outbound_media) == 1
+    assert outbound_media[0].kind == "video"
+    assert outbound_media[0].media_file == "xvid_demo.mp4"
+    assert "已附带 1 段推文视频" in meta_text
+
+
+def test_ack_outbound_cleans_up_temp_video_file(tmp_path: Path) -> None:
+    from wechat_agent.config import AgentConfig
+    from wechat_agent.core.session import SessionRuntime
+    from wechat_agent.core.tools import ToolRegistry
+    from wechat_agent.storage.db import Database
+    from wechat_agent.types import OutboundItem
+
+    pdir = tmp_path / "personas"
+    pdir.mkdir()
+    (pdir / "assistant.txt").write_text("测试", encoding="utf-8")
+    cfg = AgentConfig(data_dir=tmp_path / "data", personas_dir=pdir)
+    cfg.media_dir.mkdir(parents=True, exist_ok=True)
+    vid_file = cfg.media_dir / "xvid_temp.mp4"
+    vid_file.write_bytes(b"fake-mp4-bytes")
+
+    db = Database(cfg.db_path)
+    rt = SessionRuntime(config=cfg, db=db, provider=_VisionCaptureProvider("ok"), registry=ToolRegistry())
+    bundle_json = json.dumps(
+        {
+            "text": "标题",
+            "items": [{"kind": "video", "mediaUrl": "/wechat/agent/media/xvid_temp.mp4", "mediaFile": "xvid_temp.mp4"}],
+        },
+        ensure_ascii=False,
+    )
+    with db.transaction() as conn:
+        ids = rt._enqueue_outbound_in_tx(
+            conn,
+            conversation_id="g1@chatroom",
+            items=(OutboundItem(kind="forward_bundle", text=bundle_json),),
+        )
+    assert vid_file.is_file()
+    cmd = rt.poll_next_outbound(wait_seconds=0.1)
+    assert cmd is not None and cmd["id"] == ids[0]
+    assert rt.ack_outbound(ids[0], ok=True) is True
+    # Temp video file MUST be auto-deleted on VPS after positive ACK
+    assert not vid_file.exists()
+    db.close()

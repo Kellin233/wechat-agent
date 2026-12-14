@@ -840,6 +840,13 @@ class SessionRuntime:
                 if not text:
                     msg_type = "image"
                 break
+            if it.kind == "video" and it.media_file:
+                media_id = f"botvid_{uuid.uuid4().hex[:8]}"
+                media_summary = f"[视频] {it.media_file}"
+                if not text:
+                    msg_type = "video"
+                    text = media_summary
+                break
             if it.kind == "file" and it.media_file:
                 media_id = f"botfile_{uuid.uuid4().hex[:8]}"
                 media_summary = f"[文件] {it.media_file}"
@@ -1700,6 +1707,8 @@ class SessionRuntime:
                         url=auto_url,
                         media_dir=self.config.media_dir,
                         fallback_text=clean_text,
+                        max_video_bytes=max(0, int(self.config.max_video_mb)) * 1024 * 1024,
+                        bilibili_max_duration_s=max(0, int(self.config.bilibili_video_max_duration_s)),
                     )
                     if not summary_text and not media_items:
                         with self.db.transaction() as conn:
@@ -1722,7 +1731,11 @@ class SessionRuntime:
                         bundle_payload: dict[str, Any] = {
                             "text": summary_text,
                             "items": [
-                                {"mediaUrl": it.media_url, "mediaFile": it.media_file}
+                                {
+                                    "kind": it.kind,
+                                    "mediaUrl": it.media_url,
+                                    "mediaFile": it.media_file,
+                                }
                                 for it in media_items
                                 if it.media_url
                             ],
@@ -2673,13 +2686,19 @@ class SessionRuntime:
             ).fetchone()
             if row is None:
                 return None
+            row_kind = str(row["kind"] or "")
+            lease_s = (
+                max(float(self.config.command_lease_s), 120.0)
+                if row_kind in ("video", "forward_bundle")
+                else float(self.config.command_lease_s)
+            )
             conn.execute(
                 """
                 UPDATE outbound_commands
                 SET status = 'inflight', attempts = attempts + 1, lease_until = ?, updated_at = ?
                 WHERE command_id = ?
                 """,
-                (now + self.config.command_lease_s, now, row["command_id"]),
+                (now + lease_s, now, row["command_id"]),
             )
             return {
                 "id": str(row["command_id"]),
@@ -2692,9 +2711,10 @@ class SessionRuntime:
 
     def ack_outbound(self, command_id: str, *, ok: bool, error: str = "") -> bool:
         now = time.time()
+        cleanup_video_files: list[str] = []
         with self.db.transaction() as conn:
             row = conn.execute(
-                "SELECT attempts FROM outbound_commands WHERE command_id = ?",
+                "SELECT attempts, kind, text, media_url FROM outbound_commands WHERE command_id = ?",
                 (command_id,),
             ).fetchone()
             if row is None:
@@ -2708,6 +2728,21 @@ class SessionRuntime:
                     """,
                     (now, command_id),
                 )
+                rkind = str(row["kind"] or "")
+                if rkind == "video":
+                    murl = str(row["media_url"] or "")
+                    if murl.startswith("/wechat/agent/media/"):
+                        cleanup_video_files.append(murl.removeprefix("/wechat/agent/media/"))
+                elif rkind == "forward_bundle":
+                    try:
+                        bdata = json.loads(str(row["text"] or "{}"))
+                        for it in bdata.get("items") or ():
+                            if isinstance(it, dict) and str(it.get("kind") or "") == "video":
+                                murl = str(it.get("mediaUrl") or "")
+                                if murl.startswith("/wechat/agent/media/"):
+                                    cleanup_video_files.append(murl.removeprefix("/wechat/agent/media/"))
+                    except Exception:
+                        pass
             else:
                 attempts = int(row["attempts"])
                 new_status = "failed" if attempts >= 3 else "pending"
@@ -2719,6 +2754,16 @@ class SessionRuntime:
                     """,
                     (new_status, error[:500], now, command_id),
                 )
+        for fname in cleanup_video_files:
+            if fname and "/" not in fname and "\\" not in fname and ".." not in fname:
+                target = resolve_safe_media_path(
+                    self.config.media_dir, str(self.config.media_dir / fname)
+                )
+                if target is not None:
+                    try:
+                        target.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         if not ok:
             self._notify_outbound()
         return True

@@ -91,6 +91,8 @@ class AgentConfig:
     image_batch_enabled: bool = True
     link_merge_forward: bool = False
     link_merge_forward_staging_chat: str = ""
+    max_video_mb: int = 100
+    bilibili_video_max_duration_s: int = 300
 
     @property
     def db_path(self) -> Path:
@@ -169,6 +171,10 @@ class AgentConfig:
             link_merge_forward_staging_chat=os.getenv(
                 "AGENT_FORWARD_STAGING_CHAT", ""
             ).strip(),
+            max_video_mb=max(0, min(200, int(os.getenv("AGENT_MAX_VIDEO_MB", "100")))),
+            bilibili_video_max_duration_s=max(
+                0, min(1800, int(os.getenv("AGENT_BILIBILI_VIDEO_MAX_DURATION_S", "300")))
+            ),
             in_dialog_window_s=float(os.getenv("AGENT_IN_DIALOG_WINDOW_S", "120")),
             proactive_cooldown_s=float(os.getenv("AGENT_PROACTIVE_COOLDOWN_S", "60")),
             repeater_min_senders=max(2, int(os.getenv("AGENT_REPEATER_MIN_SENDERS", "3"))),

@@ -33,9 +33,12 @@ from wechat_agent.types import OutboundItem, ToolResult
 MAX_OUTPUT_CHARS = 3500
 MAX_IMAGES = 4
 MAX_FILES = 3
+MAX_VIDEOS = 1
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_FILE_BYTES = 15 * 1024 * 1024
+MAX_VIDEO_BYTES = 50 * 1024 * 1024
 ALLOWED_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
+ALLOWED_VIDEO_EXTS = frozenset({".mp4"})
 # Safe non-executable attachment extensions allowed to be sent as WeChat files.
 # Explicitly excludes Windows/OS executables (.exe/.bat/.cmd/.ps1/.vbs/.msi/.dll/.scr/.com/.sh/.lnk).
 ALLOWED_FILE_EXTS = frozenset({
@@ -277,6 +280,25 @@ def _extract_ipython_images(payload: dict[str, Any], media_dir: Path) -> list[Ou
     return items
 
 
+def _save_video_bytes(media_dir: Path, raw: bytes, original_name: str) -> OutboundItem | None:
+    if not raw or len(raw) > MAX_VIDEO_BYTES:
+        return None
+    ext = Path(original_name).suffix.lower()
+    if ext not in ALLOWED_VIDEO_EXTS:
+        return None
+    display_name = _sanitize_display_filename(original_name, ext)
+    ascii_stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", Path(display_name).stem).strip("_") or "video"
+    stored_name = f"svid_{uuid.uuid4().hex[:10]}_{ascii_stem[:24]}{ext}"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    out_path = media_dir / stored_name
+    out_path.write_bytes(raw)
+    return OutboundItem(
+        kind="video",
+        media_url=f"/wechat/agent/media/{stored_name}",
+        media_file=display_name,
+    )
+
+
 def _download_output_artifacts(
     client: httpx.Client,
     *,
@@ -291,17 +313,21 @@ def _download_output_artifacts(
     rejected: list[str] = []
     img_count = existing_image_count
     file_count = 0
+    video_count = 0
     for raw_path in output_files:
         rel = _validate_rel_workspace_path(raw_path)
         if not rel:
             continue
         ext = Path(rel).suffix.lower()
         is_img = ext in ALLOWED_IMAGE_EXTS
+        is_vid = ext in ALLOWED_VIDEO_EXTS
         is_file = ext in ALLOWED_FILE_EXTS
-        if not is_img and not is_file:
+        if not is_img and not is_vid and not is_file:
             rejected.append(Path(rel).name)
             continue
         if is_img and img_count >= MAX_IMAGES:
+            continue
+        if is_vid and video_count >= MAX_VIDEOS:
             continue
         if is_file and file_count >= MAX_FILES:
             continue
@@ -310,7 +336,7 @@ def _download_output_artifacts(
                 f"{base_url}/v1/sandboxes/{sandbox_id}/filesystem/download",
                 headers=_bay_headers(token),
                 params={"path": rel},
-                timeout=20.0,
+                timeout=30.0,
             )
             if resp.status_code != 200:
                 continue
@@ -319,6 +345,11 @@ def _download_output_artifacts(
                 if item is not None:
                     items.append(item)
                     img_count += 1
+            elif is_vid:
+                item = _save_video_bytes(media_dir, resp.content, original_name=Path(rel).name)
+                if item is not None:
+                    items.append(item)
+                    video_count += 1
             else:
                 item = _save_file_bytes(media_dir, resp.content, original_name=Path(rel).name)
                 if item is not None:

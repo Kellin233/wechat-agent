@@ -400,6 +400,78 @@ def _fmt_count(val: Any) -> str:
     return s
 
 
+def _download_video_to_file(
+    url: str,
+    media_dir: Path,
+    *,
+    prefix: str = "vid",
+    referer: str = "",
+    max_bytes: int = 100 * 1024 * 1024,
+    timeout: float = 40.0,
+) -> tuple[Path | None, str]:
+    """Stream-download a public MP4 video with per-hop SSRF guard and strict byte limit.
+
+    Returns `(saved_path, error_code)` where `error_code` is "" on success,
+    `"too_large"` when exceeding `max_bytes`, or `"download_failed"` otherwise.
+    """
+    if max_bytes <= 0 or not url:
+        return None, "disabled"
+    headers = {"User-Agent": _UA, "Accept": "video/mp4,video/*;q=0.9,*/*;q=0.5"}
+    if referer:
+        headers["Referer"] = referer
+
+    current = url.strip()
+    media_dir.mkdir(parents=True, exist_ok=True)
+    ts = int(time.time())
+    uid = uuid.uuid4().hex[:8]
+    out_path = media_dir / f"{prefix}_{ts}_{uid}.mp4"
+    tmp_path = out_path.with_suffix(".mp4.tmp")
+
+    try:
+        with httpx.Client(follow_redirects=False, timeout=httpx.Timeout(timeout, connect=12.0)) as client:
+            for _ in range(MAX_REDIRECTS + 1):
+                validate_public_url(current)
+                with client.stream("GET", current, headers=headers) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308):
+                        loc = resp.headers.get("location")
+                        if not loc:
+                            return None, "download_failed"
+                        current = urllib.parse.urljoin(current, loc)
+                        continue
+                    if resp.status_code >= 400:
+                        return None, f"http_{resp.status_code}"
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    if ctype and any(bad in ctype for bad in ("text/html", "application/json", "text/plain")):
+                        return None, "not_video"
+                    raw_cl = resp.headers.get("content-length") or ""
+                    if raw_cl.isdigit() and int(raw_cl) > max_bytes:
+                        return None, "too_large"
+
+                    written = 0
+                    with tmp_path.open("wb") as fh:
+                        for chunk in resp.iter_bytes(chunk_size=65536):
+                            if not chunk:
+                                continue
+                            written += len(chunk)
+                            if written > max_bytes:
+                                fh.close()
+                                tmp_path.unlink(missing_ok=True)
+                                return None, "too_large"
+                            fh.write(chunk)
+                    if written < 8 * 1024:
+                        tmp_path.unlink(missing_ok=True)
+                        return None, "too_small"
+                    tmp_path.replace(out_path)
+                    return out_path, ""
+        return None, "too_many_redirects"
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None, "download_failed"
+
+
 def _download_image_bytes(url: str, *, referer: str = "", timeout: float = 12.0) -> bytes | None:
     try:
         headers = {"User-Agent": _MOBILE_UA}
@@ -540,7 +612,12 @@ def _save_original_images(
     return saved
 
 
-def parse_xiaohongshu_rich(url: str, media_dir: Path) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None:
+def parse_xiaohongshu_rich(
+    url: str,
+    media_dir: Path,
+    *,
+    max_video_bytes: int = 100 * 1024 * 1024,
+) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None:
     """Parse Xiaohongshu / Rednote post into Mode A original text + individual original images."""
     headers = {
         "User-Agent": _MOBILE_UA,
@@ -588,32 +665,80 @@ def parse_xiaohongshu_rich(url: str, media_dir: Path) -> tuple[str, tuple[Outbou
         if u and u not in img_urls:
             img_urls.append(u)
 
-    video_url = ""
+    video_urls: list[str] = []
     if note_type == "video":
         vid = note.get("video") or {}
-        streams = ((vid.get("media") or {}).get("stream") or {}).get("h264") or []
-        if streams and isinstance(streams[0], dict):
-            video_url = str(streams[0].get("masterUrl") or "").strip()
+        media_obj = vid.get("media") or {}
+        stream_obj = media_obj.get("stream") or {}
+        for codec in ("h264", "h265"):
+            for st in (stream_obj.get(codec) or ()):
+                if not isinstance(st, dict):
+                    continue
+                for cand in (st.get("masterUrl"), *(st.get("backupUrls") or ())):
+                    u = str(cand or "").strip()
+                    if u and u not in video_urls:
+                        video_urls.append(u)
+    video_url = video_urls[0] if video_urls else ""
+
+    video_path: Path | None = None
+    video_note = ""
+    if video_urls and max_video_bytes > 0:
+        last_err = ""
+        for vu in video_urls[:3]:
+            vp, verr = _download_video_to_file(
+                vu,
+                media_dir,
+                prefix="xhsvid",
+                referer="https://www.xiaohongshu.com/",
+                max_bytes=max_video_bytes,
+            )
+            if vp is not None:
+                video_path = vp
+                break
+            last_err = verr
+        if video_path is None:
+            mb_lim = max(1, max_video_bytes // (1024 * 1024))
+            if last_err == "too_large":
+                video_note = f"🎬 视频超过 {mb_lim}MB 上限，暂未附带原视频，可点上方直链观看"
+            else:
+                video_note = "🎬 视频下载受限，已保留直链"
 
     raw_imgs: list[bytes] = []
-    for u in img_urls[:12]:
-        b = _download_image_bytes(u, referer="https://www.xiaohongshu.com/")
-        if b:
-            raw_imgs.append(b)
+    # For single-cover video notes where we successfully downloaded the MP4, skip redundant cover image
+    if not (video_path is not None and len(img_urls) <= 1):
+        for u in img_urls[:12]:
+            b = _download_image_bytes(u, referer="https://www.xiaohongshu.com/")
+            if b:
+                raw_imgs.append(b)
 
     img_paths = _save_original_images(raw_imgs, media_dir, prefix="xhs") if raw_imgs else []
-    outbound_media = tuple(
+    outbound_list: list[OutboundItem] = [
         OutboundItem(kind="image", text="", media_url=f"/wechat/agent/media/{p.name}", media_file=p.name)
         for p in img_paths
-    )
+    ]
+    if video_path is not None:
+        outbound_list.append(
+            OutboundItem(
+                kind="video",
+                text="",
+                media_url=f"/wechat/agent/media/{video_path.name}",
+                media_file=video_path.name,
+            )
+        )
+    outbound_media = tuple(outbound_list)
 
     lines = [f"📕 小红书 · {author}（👍{likes} ｜ ⭐{collects} ｜ 💬{comments}）"]
     if title:
         lines.append(f"标题：{title}")
     if desc:
         lines.append(desc[:1000])
-    if video_url:
+    if video_path is not None:
+        sz_mb = video_path.stat().st_size / (1024 * 1024)
+        lines.append(f"🎬 已附带原视频（{sz_mb:.1f}MB）")
+    elif video_url:
         lines.append(f"🎬 视频直链：{video_url}")
+        if video_note:
+            lines.append(video_note)
     if img_paths:
         if len(img_urls) > len(img_paths):
             extra_note = f"已发出前 {len(img_paths)} 张原图"
@@ -634,8 +759,14 @@ def parse_xiaohongshu_rich(url: str, media_dir: Path) -> tuple[str, tuple[Outbou
     return text, outbound_media, cache_record
 
 
-def parse_bilibili_rich(url: str, media_dir: Path) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None:
-    """Parse Bilibili video link (bilibili.com / b23.tv) into Mode A original metadata + cover image."""
+def parse_bilibili_rich(
+    url: str,
+    media_dir: Path,
+    *,
+    max_video_bytes: int = 100 * 1024 * 1024,
+    max_duration_s: int = 300,
+) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None:
+    """Parse Bilibili video link (bilibili.com / b23.tv) into metadata + short MP4 video (or cover image)."""
     resolved = url
     if "b23.tv" in url.lower():
         resolved, _, _ = _fetch_with_per_hop_ssrf_guard(
@@ -661,19 +792,70 @@ def parse_bilibili_rich(url: str, media_dir: Path) -> tuple[str, tuple[OutboundI
     author = str((data.get("owner") or {}).get("name") or "UP主").strip()
     stat = data.get("stat") or {}
     pic = str(data.get("pic") or "").strip()
+    cid = int(data.get("cid") or 0)
     dur = int(data.get("duration") or 0)
     dur_str = f"{dur // 60}:{dur % 60:02d}" if dur > 0 else ""
 
+    video_path: Path | None = None
+    video_note = ""
+    if cid > 0 and max_video_bytes > 0 and (max_duration_s <= 0 or (0 < dur <= max_duration_s)):
+        for qn in (64, 32):
+            try:
+                _, _, play_raw = _fetch_with_per_hop_ssrf_guard(
+                    f"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&qn={qn}&fnval=1&platform=html5&high_quality=1",
+                    headers={"User-Agent": _UA, "Referer": "https://www.bilibili.com/"},
+                    timeout=10.0,
+                    max_bytes=256_000,
+                )
+                play_data = (json.loads(play_raw.decode("utf-8", errors="replace")).get("data") or {})
+                durl = play_data.get("durl") or []
+                if not durl or not isinstance(durl[0], dict):
+                    continue
+                vsize = int(durl[0].get("size") or 0)
+                if vsize > max_video_bytes:
+                    video_note = f"🎬 视频体积超限（>{max(1, max_video_bytes // (1024 * 1024))}MB），已发封面与链接"
+                    continue
+                vurl = str(durl[0].get("url") or "").strip()
+                if not vurl:
+                    continue
+                vp, verr = _download_video_to_file(
+                    vurl,
+                    media_dir,
+                    prefix="bilivid",
+                    referer="https://www.bilibili.com/",
+                    max_bytes=max_video_bytes,
+                )
+                if vp is not None:
+                    video_path = vp
+                    video_note = ""
+                    break
+                if verr == "too_large":
+                    video_note = f"🎬 视频体积超限（>{max(1, max_video_bytes // (1024 * 1024))}MB），已发封面与链接"
+            except Exception:
+                continue
+    elif dur > max_duration_s > 0:
+        video_note = f"🎬 视频较长（{dur_str}），已发封面与原链接"
+
     sheet_paths: list[Path] = []
-    if pic:
+    if pic and video_path is None:
         b = _download_image_bytes(pic, referer="https://www.bilibili.com/")
         if b:
-            sheet_paths = _stitch_images_to_sheets([b], media_dir, prefix="bili", per_sheet=1)
+            sheet_paths = _save_original_images([b], media_dir, prefix="bili")
 
-    outbound_media = tuple(
+    outbound_list: list[OutboundItem] = [
         OutboundItem(kind="image", text="", media_url=f"/wechat/agent/media/{p.name}", media_file=p.name)
         for p in sheet_paths
-    )
+    ]
+    if video_path is not None:
+        outbound_list.append(
+            OutboundItem(
+                kind="video",
+                text="",
+                media_url=f"/wechat/agent/media/{video_path.name}",
+                media_file=video_path.name,
+            )
+        )
+    outbound_media = tuple(outbound_list)
     lines = [
         f"📺 B站 · UP主「{author}」" + (f"（时长 {dur_str}）" if dur_str else ""),
         f"标题：{title}",
@@ -681,6 +863,11 @@ def parse_bilibili_rich(url: str, media_dir: Path) -> tuple[str, tuple[OutboundI
     ]
     if desc and desc != "-":
         lines.append(f"简介：{desc[:500]}")
+    if video_path is not None:
+        sz_mb = video_path.stat().st_size / (1024 * 1024)
+        lines.append(f"🎬 已附带视频（{sz_mb:.1f}MB）")
+    elif video_note:
+        lines.append(video_note)
     lines.append(f"🔗 https://www.bilibili.com/video/{bvid}")
     text = "\n".join(lines)
 
@@ -720,10 +907,39 @@ def load_last_share(db: Database, scope_id: str) -> dict[str, Any] | None:
         return None
 
 
+def _extract_twitter_video_candidates(video_obj: dict[str, Any]) -> list[str]:
+    """Return MP4 URLs from an FxTwitter video object ordered highest bitrate -> lowest."""
+    scored: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for fmt in (video_obj.get("formats") or ()):
+        if not isinstance(fmt, dict):
+            continue
+        u = str(fmt.get("url") or "").strip()
+        container = str(fmt.get("container") or "").lower()
+        if not u or u in seen:
+            continue
+        if container and container != "mp4" and ".mp4" not in u.lower():
+            continue
+        if ".m3u8" in u.lower():
+            continue
+        br = int(fmt.get("bitrate") or 0)
+        scored.append((br, u))
+        seen.add(u)
+    scored.sort(key=lambda x: x[0], reverse=True)
+    out = [u for _, u in scored]
+    primary = str(video_obj.get("url") or "").strip()
+    if primary and primary not in seen and ".m3u8" not in primary.lower():
+        out.insert(0, primary)
+    return out
+
+
 def parse_twitter_rich(
-    url: str, media_dir: Path
+    url: str,
+    media_dir: Path,
+    *,
+    max_video_bytes: int = 100 * 1024 * 1024,
 ) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None:
-    """Parse X/Twitter status via public FxTwitter JSON API -> full text + stitched tweet images."""
+    """Parse X/Twitter status via public FxTwitter JSON API -> full text + original images & MP4 videos."""
     parsed = urllib.parse.urlparse(url)
     m = re.search(r"/([^/]+)/status/(\d+)", parsed.path or "")
     if not m:
@@ -753,6 +969,7 @@ def parse_twitter_rich(
         body = f"{body}\n\n[引用 @{q_author}]：{str(quote.get('text') or '').strip()}".strip()
 
     img_urls: list[str] = []
+    video_objs: list[dict[str, Any]] = []
     for container in (tweet, quote):
         if not isinstance(container, dict):
             continue
@@ -762,9 +979,41 @@ def parse_twitter_rich(
             if u and u not in img_urls:
                 img_urls.append(u)
         for vd in (media.get("videos") or ()):
+            if isinstance(vd, dict):
+                video_objs.append(vd)
+
+    video_paths: list[Path] = []
+    video_notes: list[str] = []
+    for vd in video_objs[:2]:
+        cands = _extract_twitter_video_candidates(vd)
+        downloaded: Path | None = None
+        last_err = ""
+        if cands and max_video_bytes > 0:
+            for vu in cands[:4]:
+                vp, verr = _download_video_to_file(
+                    vu,
+                    media_dir,
+                    prefix="xvid",
+                    referer="https://x.com/",
+                    max_bytes=max_video_bytes,
+                )
+                if vp is not None:
+                    downloaded = vp
+                    break
+                last_err = verr
+                if verr not in ("too_large", "download_failed") and not verr.startswith("http_"):
+                    break
+        if downloaded is not None:
+            video_paths.append(downloaded)
+        else:
             thumb = str(vd.get("thumbnail_url") or "").strip()
             if thumb and thumb not in img_urls:
                 img_urls.append(thumb)
+            if last_err == "too_large":
+                mb_lim = max(1, max_video_bytes // (1024 * 1024))
+                video_notes.append(f"🎬 视频超过 {mb_lim}MB 上限，已发封面图（可点原链接观看）")
+            elif cands:
+                video_notes.append("🎬 视频暂无法下载，已发封面图")
 
     raw_imgs: list[bytes] = []
     for u in img_urls[:6]:
@@ -773,10 +1022,15 @@ def parse_twitter_rich(
             raw_imgs.append(b)
 
     img_paths = _save_original_images(raw_imgs, media_dir, prefix="xpost") if raw_imgs else []
-    outbound_media = tuple(
+    outbound_list: list[OutboundItem] = [
         OutboundItem(kind="image", media_url=f"/wechat/agent/media/{p.name}", media_file=p.name)
         for p in img_paths
-    )
+    ]
+    for vp in video_paths:
+        outbound_list.append(
+            OutboundItem(kind="video", media_url=f"/wechat/agent/media/{vp.name}", media_file=vp.name)
+        )
+    outbound_media = tuple(outbound_list)
 
     stats = (
         f"❤️ {_fmt_count(tweet.get('likes'))}  "
@@ -786,6 +1040,11 @@ def parse_twitter_rich(
     meta_lines = [f"🐦 X/Twitter | {author}", body or "（纯图/视频推文）", stats]
     if img_paths:
         meta_lines.append(f"🖼️ 已发出 {len(img_paths)} 张推文原图")
+    if video_paths:
+        total_mb = sum(vp.stat().st_size for vp in video_paths) / (1024 * 1024)
+        meta_lines.append(f"🎬 已附带 {len(video_paths)} 段推文视频（共 {total_mb:.1f}MB）")
+    elif video_notes:
+        meta_lines.append(video_notes[0])
     meta_text = "\n".join(meta_lines)
     cache_rec = {
         "platform": "x",
@@ -804,20 +1063,27 @@ def build_auto_url_reply(
     url: str,
     media_dir: Path,
     fallback_text: str = "",
+    max_video_bytes: int = 100 * 1024 * 1024,
+    bilibili_max_duration_s: int = 300,
 ) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any] | None]:
-    """Mode A for rich social links (Xiaohongshu/Bilibili/X: original text + HD images);
+    """Mode A for rich social links (Xiaohongshu/Bilibili/X: original text + HD images + MP4 videos);
     multimodal `summarize_url` for general web pages & GitHub repos; silent skip on anti-crawl walls."""
     host = (urllib.parse.urlparse(url).hostname or "").lower()
     if any(d in host for d in ("xiaohongshu.com", "xhslink.com", "rednote.com")):
-        res = parse_xiaohongshu_rich(url, media_dir)
+        res = parse_xiaohongshu_rich(url, media_dir, max_video_bytes=max_video_bytes)
         if res is not None:
             return res
     elif any(d in host for d in ("bilibili.com", "b23.tv")):
-        res = parse_bilibili_rich(url, media_dir)
+        res = parse_bilibili_rich(
+            url,
+            media_dir,
+            max_video_bytes=max_video_bytes,
+            max_duration_s=bilibili_max_duration_s,
+        )
         if res is not None:
             return res
     elif any(d in host for d in ("x.com", "twitter.com")):
-        res = parse_twitter_rich(url, media_dir)
+        res = parse_twitter_rich(url, media_dir, max_video_bytes=max_video_bytes)
         if res is not None:
             return res
 

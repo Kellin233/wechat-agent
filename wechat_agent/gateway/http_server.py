@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import json
 import mimetypes
+import shutil
 import signal
 import threading
 import time
@@ -176,13 +177,14 @@ def make_http_server(
                 if target is None:
                     self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
                     return
-                raw = target.read_bytes()
+                fsize = target.stat().st_size
                 mime, _ = mimetypes.guess_type(str(target))
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", mime or "application/octet-stream")
-                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Content-Length", str(fsize))
                 self.end_headers()
-                self.wfile.write(raw)
+                with target.open("rb") as fh:
+                    shutil.copyfileobj(fh, self.wfile, length=65536)
                 return
 
             if parsed.path.startswith("/wechat/agent/stickers/"):
