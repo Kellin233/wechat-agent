@@ -1708,6 +1708,7 @@ class SessionRuntime:
                         media_dir=self.config.media_dir,
                         fallback_text=clean_text,
                         max_video_bytes=max(0, int(self.config.max_video_mb)) * 1024 * 1024,
+                        video_target_bytes=max(0, int(self.config.video_target_mb)) * 1024 * 1024,
                         bilibili_max_duration_s=max(0, int(self.config.bilibili_video_max_duration_s)),
                     )
                     if not summary_text and not media_items:

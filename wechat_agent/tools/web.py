@@ -11,7 +11,9 @@ import json
 import math
 import os
 import re
+import shutil
 import socket
+import subprocess
 import time
 import urllib.parse
 import uuid
@@ -472,6 +474,195 @@ def _download_video_to_file(
         return None, "download_failed"
 
 
+def _probe_video_meta(path: Path) -> tuple[float, int, int, str]:
+    """Return (duration_s, width, height, video_codec_lower) via ffprobe, or zeros on failure."""
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe or not path.is_file():
+        return 0.0, 0, 0, ""
+    try:
+        proc = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=12.0,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return 0.0, 0, 0, ""
+        info = json.loads(proc.stdout)
+        fmt = info.get("format") or {}
+        dur = 0.0
+        try:
+            dur = float(fmt.get("duration") or 0.0)
+        except (TypeError, ValueError):
+            dur = 0.0
+        width, height, vcodec = 0, 0, ""
+        for st in info.get("streams") or ():
+            if isinstance(st, dict) and st.get("codec_type") == "video":
+                width = int(st.get("width") or 0)
+                height = int(st.get("height") or 0)
+                vcodec = str(st.get("codec_name") or "").strip().lower()
+                if dur <= 0.0:
+                    try:
+                        dur = float(st.get("duration") or 0.0)
+                    except (TypeError, ValueError):
+                        pass
+                break
+        return max(0.0, dur), width, height, vcodec
+    except Exception:
+        return 0.0, 0, 0, ""
+
+
+def _compress_video_for_wechat(
+    src_path: Path,
+    *,
+    target_bytes: int = 23 * 1024 * 1024,
+    timeout_s: float = 150.0,
+) -> tuple[Path, int, int]:
+    """Adaptively transcode oversized or non-H.264 MP4 videos into crisp WeChat-friendly H.264/AAC MP4.
+
+    Videos already <= target_bytes and H.264 pass through untouched (0 quality loss).
+    Returns (final_path, orig_bytes, final_bytes).
+    """
+    if not src_path.is_file():
+        return src_path, 0, 0
+    orig_size = src_path.stat().st_size
+    if target_bytes <= 0 or orig_size <= 0:
+        return src_path, orig_size, orig_size
+
+    duration, _w, _h, vcodec = _probe_video_meta(src_path)
+    needs_size_shrink = orig_size > target_bytes
+    needs_codec_fix = bool(vcodec) and vcodec not in ("h264", "avc1")
+    if not needs_size_shrink and not needs_codec_fix:
+        return src_path, orig_size, orig_size
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return src_path, orig_size, orig_size
+
+    out_path = src_path.with_name(src_path.stem + "_cmp.mp4")
+    try:
+        cmd: list[str] = [
+            ffmpeg_bin,
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src_path),
+        ]
+        if needs_size_shrink and duration > 0.5:
+            # Leave ~10% headroom for MP4 muxing overhead + VBR peaks so final size lands safely under target_bytes.
+            budget_bits = int(target_bytes * 0.90 * 8)
+            total_bps = budget_bits / duration
+            if total_bps >= 500_000:
+                audio_bps = 96_000
+            elif total_bps >= 250_000:
+                audio_bps = 64_000
+            else:
+                audio_bps = 48_000
+            video_bps = max(140_000, int(total_bps - audio_bps))
+            if video_bps >= 1_100_000:
+                max_side = 1280
+            elif video_bps >= 500_000:
+                max_side = 960
+            elif video_bps >= 250_000:
+                max_side = 720
+            else:
+                max_side = 640
+            vf = (
+                f"scale=w='min(iw,{max_side})':h='min(ih,{max_side})':force_original_aspect_ratio=decrease,"
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+            )
+            cmd.extend(
+                [
+                    "-vf",
+                    vf,
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-profile:v",
+                    "main",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-b:v",
+                    str(video_bps),
+                    "-maxrate",
+                    str(int(video_bps * 1.25)),
+                    "-bufsize",
+                    str(int(video_bps * 2.0)),
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    f"{audio_bps // 1000}k",
+                    "-ac",
+                    "2",
+                    "-movflags",
+                    "+faststart",
+                    str(out_path),
+                ]
+            )
+        else:
+            # Either duration unavailable or small non-H.264 clip: CRF 24-28 with 720p cap
+            crf = "28" if needs_size_shrink else "23"
+            vf = (
+                "scale=w='min(iw,1280)':h='min(ih,1280)':force_original_aspect_ratio=decrease,"
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+            )
+            cmd.extend(
+                [
+                    "-vf",
+                    vf,
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-profile:v",
+                    "main",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-crf",
+                    crf,
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "96k",
+                    "-ac",
+                    "2",
+                    "-movflags",
+                    "+faststart",
+                    str(out_path),
+                ]
+            )
+
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+        if proc.returncode == 0 and out_path.is_file():
+            out_size = out_path.stat().st_size
+            if out_size >= 8 * 1024 and (
+                (needs_size_shrink and out_size < orig_size)
+                or (not needs_size_shrink and out_size <= target_bytes)
+            ):
+                out_path.replace(src_path)
+                return src_path, orig_size, out_size
+        out_path.unlink(missing_ok=True)
+    except Exception:
+        try:
+            out_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return src_path, orig_size, orig_size
+
+
 def _download_image_bytes(url: str, *, referer: str = "", timeout: float = 12.0) -> bytes | None:
     try:
         headers = {"User-Agent": _MOBILE_UA}
@@ -617,6 +808,7 @@ def parse_xiaohongshu_rich(
     media_dir: Path,
     *,
     max_video_bytes: int = 100 * 1024 * 1024,
+    video_target_bytes: int = 23 * 1024 * 1024,
 ) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None:
     """Parse Xiaohongshu / Rednote post into Mode A original text + individual original images."""
     headers = {
@@ -681,6 +873,8 @@ def parse_xiaohongshu_rich(
     video_url = video_urls[0] if video_urls else ""
 
     video_path: Path | None = None
+    video_orig_bytes = 0
+    video_final_bytes = 0
     video_note = ""
     if video_urls and max_video_bytes > 0:
         last_err = ""
@@ -693,7 +887,9 @@ def parse_xiaohongshu_rich(
                 max_bytes=max_video_bytes,
             )
             if vp is not None:
-                video_path = vp
+                video_path, video_orig_bytes, video_final_bytes = _compress_video_for_wechat(
+                    vp, target_bytes=video_target_bytes
+                )
                 break
             last_err = verr
         if video_path is None:
@@ -733,8 +929,12 @@ def parse_xiaohongshu_rich(
     if desc:
         lines.append(desc[:1000])
     if video_path is not None:
-        sz_mb = video_path.stat().st_size / (1024 * 1024)
-        lines.append(f"🎬 已附带原视频（{sz_mb:.1f}MB）")
+        sz_mb = (video_final_bytes or video_path.stat().st_size) / (1024 * 1024)
+        if video_orig_bytes > video_final_bytes > 0 and (video_orig_bytes - video_final_bytes) >= 512 * 1024:
+            orig_mb = video_orig_bytes / (1024 * 1024)
+            lines.append(f"🎬 已附带视频（原 {orig_mb:.1f}MB → 压后 {sz_mb:.1f}MB）")
+        else:
+            lines.append(f"🎬 已附带原视频（{sz_mb:.1f}MB）")
     elif video_url:
         lines.append(f"🎬 视频直链：{video_url}")
         if video_note:
@@ -764,6 +964,7 @@ def parse_bilibili_rich(
     media_dir: Path,
     *,
     max_video_bytes: int = 100 * 1024 * 1024,
+    video_target_bytes: int = 23 * 1024 * 1024,
     max_duration_s: int = 300,
 ) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None:
     """Parse Bilibili video link (bilibili.com / b23.tv) into metadata + short MP4 video (or cover image)."""
@@ -797,6 +998,8 @@ def parse_bilibili_rich(
     dur_str = f"{dur // 60}:{dur % 60:02d}" if dur > 0 else ""
 
     video_path: Path | None = None
+    video_orig_bytes = 0
+    video_final_bytes = 0
     video_note = ""
     if cid > 0 and max_video_bytes > 0 and (max_duration_s <= 0 or (0 < dur <= max_duration_s)):
         for qn in (64, 32):
@@ -826,7 +1029,9 @@ def parse_bilibili_rich(
                     max_bytes=max_video_bytes,
                 )
                 if vp is not None:
-                    video_path = vp
+                    video_path, video_orig_bytes, video_final_bytes = _compress_video_for_wechat(
+                        vp, target_bytes=video_target_bytes
+                    )
                     video_note = ""
                     break
                 if verr == "too_large":
@@ -864,8 +1069,12 @@ def parse_bilibili_rich(
     if desc and desc != "-":
         lines.append(f"简介：{desc[:500]}")
     if video_path is not None:
-        sz_mb = video_path.stat().st_size / (1024 * 1024)
-        lines.append(f"🎬 已附带视频（{sz_mb:.1f}MB）")
+        sz_mb = (video_final_bytes or video_path.stat().st_size) / (1024 * 1024)
+        if video_orig_bytes > video_final_bytes > 0 and (video_orig_bytes - video_final_bytes) >= 512 * 1024:
+            orig_mb = video_orig_bytes / (1024 * 1024)
+            lines.append(f"🎬 已附带视频（原 {orig_mb:.1f}MB → 压后 {sz_mb:.1f}MB）")
+        else:
+            lines.append(f"🎬 已附带视频（{sz_mb:.1f}MB）")
     elif video_note:
         lines.append(video_note)
     lines.append(f"🔗 https://www.bilibili.com/video/{bvid}")
@@ -938,6 +1147,7 @@ def parse_twitter_rich(
     media_dir: Path,
     *,
     max_video_bytes: int = 100 * 1024 * 1024,
+    video_target_bytes: int = 23 * 1024 * 1024,
 ) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None:
     """Parse X/Twitter status via public FxTwitter JSON API -> full text + original images & MP4 videos."""
     parsed = urllib.parse.urlparse(url)
@@ -998,7 +1208,7 @@ def parse_twitter_rich(
                     max_bytes=max_video_bytes,
                 )
                 if vp is not None:
-                    downloaded = vp
+                    downloaded, _, _ = _compress_video_for_wechat(vp, target_bytes=video_target_bytes)
                     break
                 last_err = verr
                 if verr not in ("too_large", "download_failed") and not verr.startswith("http_"):
@@ -1064,13 +1274,19 @@ def build_auto_url_reply(
     media_dir: Path,
     fallback_text: str = "",
     max_video_bytes: int = 100 * 1024 * 1024,
+    video_target_bytes: int = 23 * 1024 * 1024,
     bilibili_max_duration_s: int = 300,
 ) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any] | None]:
     """Mode A for rich social links (Xiaohongshu/Bilibili/X: original text + HD images + MP4 videos);
     multimodal `summarize_url` for general web pages & GitHub repos; silent skip on anti-crawl walls."""
     host = (urllib.parse.urlparse(url).hostname or "").lower()
     if any(d in host for d in ("xiaohongshu.com", "xhslink.com", "rednote.com")):
-        res = parse_xiaohongshu_rich(url, media_dir, max_video_bytes=max_video_bytes)
+        res = parse_xiaohongshu_rich(
+            url,
+            media_dir,
+            max_video_bytes=max_video_bytes,
+            video_target_bytes=video_target_bytes,
+        )
         if res is not None:
             return res
     elif any(d in host for d in ("bilibili.com", "b23.tv")):
@@ -1078,12 +1294,18 @@ def build_auto_url_reply(
             url,
             media_dir,
             max_video_bytes=max_video_bytes,
+            video_target_bytes=video_target_bytes,
             max_duration_s=bilibili_max_duration_s,
         )
         if res is not None:
             return res
     elif any(d in host for d in ("x.com", "twitter.com")):
-        res = parse_twitter_rich(url, media_dir, max_video_bytes=max_video_bytes)
+        res = parse_twitter_rich(
+            url,
+            media_dir,
+            max_video_bytes=max_video_bytes,
+            video_target_bytes=video_target_bytes,
+        )
         if res is not None:
             return res
 
@@ -1194,12 +1416,20 @@ def _h_url_summary(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         host = (urllib.parse.urlparse(url).hostname or "").lower()
         media_dir = ctx.config.media_dir if ctx.config is not None else None
         rich_res: tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None = None
+        max_vbytes = max(0, int(ctx.config.max_video_mb)) * 1024 * 1024 if ctx.config is not None else 100 * 1024 * 1024
+        target_vbytes = max(0, int(ctx.config.video_target_mb)) * 1024 * 1024 if ctx.config is not None else 23 * 1024 * 1024
         if media_dir is not None and any(d in host for d in ("xiaohongshu.com", "xhslink.com", "rednote.com")):
-            rich_res = parse_xiaohongshu_rich(url, media_dir)
+            rich_res = parse_xiaohongshu_rich(
+                url, media_dir, max_video_bytes=max_vbytes, video_target_bytes=target_vbytes
+            )
         elif media_dir is not None and any(d in host for d in ("bilibili.com", "b23.tv")):
-            rich_res = parse_bilibili_rich(url, media_dir)
+            rich_res = parse_bilibili_rich(
+                url, media_dir, max_video_bytes=max_vbytes, video_target_bytes=target_vbytes
+            )
         elif media_dir is not None and any(d in host for d in ("x.com", "twitter.com")):
-            rich_res = parse_twitter_rich(url, media_dir)
+            rich_res = parse_twitter_rich(
+                url, media_dir, max_video_bytes=max_vbytes, video_target_bytes=target_vbytes
+            )
 
         if rich_res is not None:
             meta_text, outbound_media, cache_rec = rich_res

@@ -445,31 +445,55 @@ def merge_forward_via_staging(
                 return {"status": "error", "message": "staging_send_video_failed"}
             time.sleep(1.5)
 
-    # Wait for staging messages (and video uploads) to settle in DB & UI
+    # Wait for staging messages (and FULL Tencent CDN video upload!) to settle before clicking 合并转发
     if staging_conv_id:
         settle_s = max(5.0, min(14.0, 1.0 * expected_msgs))
         if vids:
-            settle_s = max(settle_s, min(60.0, 20.0 * len(vids)))
+            settle_s = max(settle_s, min(95.0, 45.0 * len(vids)))
         settle_deadline = time.time() + settle_s
+        vids_uploaded_ok = not bool(vids)
         while time.time() < settle_deadline:
             try:
                 recent = db.get_messages(staging_conv_id, limit=expected_msgs + 6)
-                new_cnt = sum(
-                    1
-                    for r in recent
-                    if int(r.get("sort_seq") or 0) > staging_before_seq
-                )
-                if new_cnt >= expected_msgs:
-                    break
+                new_rows = [
+                    r for r in recent if int(r.get("sort_seq") or 0) > staging_before_seq
+                ]
+                if len(new_rows) >= expected_msgs:
+                    if not vids:
+                        break
+                    # For videos, verify EVERY video row has finished uploading to Tencent CDN
+                    # (`server_id > 0` AND `cdnvideourl` populated AND `offset >= length`).
+                    # Clicking 合并转发 before CDN upload completes turns the video into a dead `[视频]` text stub!
+                    vid_rows = [
+                        r for r in new_rows if str(r.get("type") or "") == "\u89c6\u9891"
+                    ]
+                    if len(vid_rows) >= len(vids):
+                        done_vids = 0
+                        for vr in vid_rows[: len(vids)]:
+                            lid = int(vr.get("local_id") or 0)
+                            row_meta = db.get_message_row(staging_conv_id, lid) if lid > 0 else None
+                            srv_id = int((row_meta or {}).get("server_id") or 0)
+                            raw_vc = (row_meta or {}).get("content") or vr.get("content") or ""
+                            vc = _decompress_db_content(raw_vc)
+                            has_cdn = 'cdnvideourl="' in vc and 'cdnvideourl=""' not in vc
+                            m_len = re.search(r'length="(\d+)"', vc)
+                            m_off = re.search(r'offset="(\d+)"', vc)
+                            off_done = (
+                                (int(m_off.group(1)) >= int(m_len.group(1)) and int(m_len.group(1)) > 0)
+                                if (m_len and m_off)
+                                else True
+                            )
+                            if srv_id > 0 and has_cdn and off_done:
+                                done_vids += 1
+                        if done_vids >= len(vids):
+                            vids_uploaded_ok = True
+                            break
             except Exception:
                 break
-            time.sleep(0.45)
-    if vids:
-        # Give WeChat PC extra time to finish uploading large MP4(s) before clicking 合并转发
-        total_vid_mb = sum(vp.stat().st_size for vp in vids if vp.is_file()) / (1024 * 1024)
-        time.sleep(min(12.0, max(2.5, total_vid_mb * 0.25)))
-    else:
-        time.sleep(0.7)
+            time.sleep(0.8 if vids else 0.4)
+        if vids and not vids_uploaded_ok:
+            return {"status": "error", "message": "staging_video_upload_timeout"}
+    time.sleep(1.2 if vids else 0.7)
 
     try:
         # 3. Right-click latest message -> click 多选

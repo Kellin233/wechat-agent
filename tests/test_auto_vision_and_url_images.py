@@ -461,3 +461,45 @@ def test_ack_outbound_cleans_up_temp_video_file(tmp_path: Path) -> None:
     # Temp video file MUST be auto-deleted on VPS after positive ACK
     assert not vid_file.exists()
     db.close()
+
+
+def test_compress_video_for_wechat_passthrough_and_adaptive_shrink(tmp_path: Path, monkeypatch: Any) -> None:
+    import wechat_agent.tools.web as web_mod
+
+    # Case 1: H.264 video <= target_bytes passes through without calling ffmpeg
+    small = tmp_path / "small.mp4"
+    small.write_bytes(b"0" * (200 * 1024))
+    called: list[list[str]] = []
+    monkeypatch.setattr(web_mod, "_probe_video_meta", lambda p: (30.0, 1280, 720, "h264"))
+    monkeypatch.setattr(web_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    def fake_run(cmd: list[str], **kw: Any) -> Any:
+        called.append(cmd)
+        out_p = Path(cmd[-1])
+        out_p.write_bytes(b"1" * (80 * 1024))
+
+        class _R:
+            returncode = 0
+
+        return _R()
+
+    monkeypatch.setattr(web_mod.subprocess, "run", fake_run)
+    p1, orig1, final1 = web_mod._compress_video_for_wechat(small, target_bytes=500 * 1024)
+    assert p1 == small and orig1 == final1 == 200 * 1024
+    assert called == []
+
+    # Case 2: Oversized video (> target_bytes) invokes ffmpeg with adaptive bitrate + faststart + yuv420p
+    big = tmp_path / "big.mp4"
+    big.write_bytes(b"0" * (1200 * 1024))
+    monkeypatch.setattr(web_mod, "_probe_video_meta", lambda p: (600.0, 1920, 1080, "h264"))
+    p2, orig2, final2 = web_mod._compress_video_for_wechat(big, target_bytes=500 * 1024)
+    assert p2 == big
+    assert orig2 == 1200 * 1024
+    assert final2 == 80 * 1024
+    assert big.stat().st_size == 80 * 1024
+    assert len(called) == 1
+    cmd = called[0]
+    assert "libx264" in cmd
+    assert "yuv420p" in cmd
+    assert "+faststart" in cmd
+    assert "veryfast" in cmd
