@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import json
 import mimetypes
+import signal
 import threading
 import time
 import uuid
@@ -424,7 +425,20 @@ def main() -> None:
     config = AgentConfig.from_env()
     runtime = build_runtime(config)
     runtime.scheduler.start()
+    replayed = runtime.replay_orphaned_tasks_async(max_age_s=60.0)
+    if replayed:
+        print(f"[wechat-agent] replaying {replayed} orphaned recent task(s)", flush=True)
     server = make_http_server(runtime)
+
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        print("[wechat-agent] SIGTERM received, draining in-flight turns...", flush=True)
+        threading.Thread(target=server.shutdown, daemon=True, name="sigterm-shutdown").start()
+
+    try:
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+    except (ValueError, OSError):
+        pass
+
     print(
         f"[wechat-agent] listening on http://{config.host}:{config.port} "
         f"provider={config.provider} db={config.db_path}",
@@ -435,6 +449,9 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        drained = runtime.wait_for_inflight(timeout_s=25.0)
+        if not drained:
+            print("[wechat-agent] shutdown drain timed out; closing anyway", flush=True)
         runtime.scheduler.stop()
         server.server_close()
         runtime.db.close()

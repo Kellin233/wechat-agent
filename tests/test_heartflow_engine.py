@@ -627,3 +627,117 @@ def test_dialog_half_life_matches_in_dialog_window_s() -> None:
     )
     assert d_out.trigger is None
     assert d_out.facts.dialog_momentum < 0.35
+
+
+def test_ambient_bubble_text_reply_refreshes_sender_dialog_momentum(tmp_path: Path) -> None:
+    """Reproduces the 10:54->10:55 missed-followup bug: an ambient_bubble text reply
+    must refresh dialog_momentum for the addressed sender so their immediate followup
+    enters active_dialog instead of being silently dropped by proactive_cooldown."""
+    clock = FakeClock()
+    cfg = HeartflowConfig(
+        mode="soft",
+        in_dialog_window_s=60.0,
+        dialog_half_life_s=40.0,
+        proactive_cooldown_s=60.0,
+        talk_value=0.70,
+        view_floor=0.25,
+    )
+    engine = HeartflowEngine(cfg, clock=clock.mono, wall_clock=clock.wall)
+    scope = "group:g1@chatroom"
+
+    # Bot replies via ambient_bubble with refresh_dialog=True
+    engine.mark_reply(scope, proactive=True, sender_id="u_alice", refresh_dialog=True)
+    clock.advance(13.0)
+
+    # Same speaker follows up 13s later while proactive_cooldown is still active
+    d_alice = engine.observe(
+        scope,
+        Arrival(at_mono=clock.mono(), at_wall=clock.wall(), sender_id="u_alice", text="那你帮我写个小游戏"),
+        GroupSignals(proactive_enabled=True),
+    )
+    assert d_alice.session_action == "planner"
+    assert d_alice.trigger == "active_dialog"
+    assert d_alice.facts.dialog_momentum >= 0.35
+
+    # Another speaker does NOT inherit u_alice's dialog momentum and stays gated by proactive cooldown
+    d_bob = engine.observe(
+        scope,
+        Arrival(at_mono=clock.mono(), at_wall=clock.wall(), sender_id="u_bob", text="中午吃啥"),
+        GroupSignals(proactive_enabled=True),
+    )
+    assert d_bob.trigger != "active_dialog"
+
+
+def test_recover_orphaned_pending_tasks_and_inflight_drain(tmp_path: Path) -> None:
+    import time
+
+    runtime, _reply_prov, _planner_prov = _make_runtime(
+        tmp_path,
+        mode="soft",
+        reply_responses=[LLMResponse(content="收到，重启补回！")],
+        planner_responses=[],
+    )
+    now = time.time()
+    # Insert 3 orphaned pending tasks:
+    # 1) fresh explicit @ mention -> MUST be recovered & replayed
+    # 2) fresh non-explicit ambient -> MUST be dropped, not replayed
+    # 3) ancient explicit @ mention (> 60s) -> MUST be dropped as stale
+    with runtime.db.transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO inbox_tasks (task_id, event_id, scope_id, payload_json, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 'pending', ?, ?)
+            """,
+            (
+                "task-fresh-explicit",
+                "ev-fresh-1",
+                "group:g-heartflow@chatroom",
+                '{"text":"帮我算个账","sender_id":"u1","sender_name":"Alice","explicit":true,"allow_semantic_skip":false,"is_special":false}',
+                now - 5.0,
+                now - 5.0,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO inbox_tasks (task_id, event_id, scope_id, payload_json, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 'pending', ?, ?)
+            """,
+            (
+                "task-fresh-ambient",
+                "ev-fresh-2",
+                "group:g-heartflow@chatroom",
+                '{"text":"随便聊聊","sender_id":"u2","sender_name":"Bob","explicit":false,"allow_semantic_skip":true,"is_special":false}',
+                now - 5.0,
+                now - 5.0,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO inbox_tasks (task_id, event_id, scope_id, payload_json, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 'pending', ?, ?)
+            """,
+            (
+                "task-old-explicit",
+                "ev-old-1",
+                "group:g-heartflow@chatroom",
+                '{"text":"很久之前的消息","sender_id":"u1","sender_name":"Alice","explicit":true,"allow_semantic_skip":false,"is_special":false}',
+                now - 300.0,
+                now - 300.0,
+            ),
+        )
+
+    replays = runtime.recover_orphaned_tasks(max_age_s=60.0)
+    assert len(replays) == 1
+    assert replays[0].text == "帮我算个账"
+    assert replays[0].mentioned is True
+    assert replays[0].conversation_id == "g-heartflow@chatroom"
+
+    # Second call returns nothing (idempotent, never double-replays)
+    assert runtime.recover_orphaned_tasks(max_age_s=60.0) == []
+
+    # Executing the recovered event produces a real reply
+    out = runtime.handle_event(replays[0])
+    assert out.accepted is True
+    assert out.reply_text == "收到，重启补回！"
+    assert runtime.wait_for_inflight(timeout_s=2.0) is True
+    runtime.db.close()

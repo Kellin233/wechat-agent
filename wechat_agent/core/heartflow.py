@@ -842,15 +842,22 @@ class HeartflowEngine:
             )
 
     def mark_reply(
-        self, scope_id: str, *, proactive: bool, sender_id: str = ""
+        self,
+        scope_id: str,
+        *,
+        proactive: bool,
+        sender_id: str = "",
+        refresh_dialog: bool | None = None,
     ) -> None:
         now = self._clock()
+        should_refresh = (not proactive) if refresh_dialog is None else bool(refresh_dialog)
         with self._lock:
             state = self._state(scope_id)
             state.last_bot_reply_mono = now
-            # Legacy deliberately does not open sticky follow-up dialog after a
-            # proactive chime/bubble; keep soft dialog momentum consistent.
-            if not proactive:
+            # Legacy deliberately did not open sticky follow-up dialog after a
+            # proactive chime/bubble, unless the caller explicitly requests
+            # refreshing dialog momentum (e.g. a genuine text reply to a speaker).
+            if should_refresh:
                 state.dialog_mark_mono = now
                 if sender_id:
                     state.dialog_marks_by_sender[sender_id] = now

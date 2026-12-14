@@ -223,6 +223,9 @@ class SessionRuntime:
         self._scope_locks: dict[str, threading.RLock] = {}
         self._outbound_cond = threading.Condition()
         self._vision_sem = threading.Semaphore(3)
+        self._inflight_lock = threading.Lock()
+        self._inflight_cond = threading.Condition(self._inflight_lock)
+        self._inflight_count: int = 0
 
         # Per-group rate limit state (non-admin replies)
         self._rate_lock = threading.Lock()
@@ -827,8 +830,115 @@ class SessionRuntime:
                 (scope.scope_id, bot_event_id, bot_name, text, now),
             )
 
+    def wait_for_inflight(self, timeout_s: float = 25.0) -> bool:
+        """Wait until all in-flight `handle_event` calls complete (for graceful shutdown)."""
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        with self._inflight_cond:
+            while self._inflight_count > 0:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                self._inflight_cond.wait(timeout=rem)
+            return True
+
+    def recover_orphaned_tasks(self, max_age_s: float = 60.0) -> list[InboundEvent]:
+        """Find recent orphaned `pending` explicit/@/DM tasks interrupted by an unclean restart.
+
+        Marks older stale `pending` rows as `dropped` and marks recovered rows as `done`
+        (`replayed_after_restart`) atomically so each interrupted turn is replayed at most once.
+        """
+        now = time.time()
+        cutoff = now - max(5.0, float(max_age_s))
+        replays: list[InboundEvent] = []
+        with self.db.transaction() as conn:
+            # Sweep ancient orphaned pending tasks so they do not pile up forever
+            conn.execute(
+                """
+                UPDATE inbox_tasks
+                SET status = 'dropped', error = 'orphaned_before_restart', updated_at = ?
+                WHERE status = 'pending' AND created_at < ?
+                """,
+                (now, cutoff),
+            )
+            rows = conn.execute(
+                """
+                SELECT t.task_id, t.event_id, t.scope_id, t.payload_json, t.created_at,
+                       s.scope_type, s.conversation_id, s.display_name
+                FROM inbox_tasks t
+                LEFT JOIN scopes s ON s.scope_id = t.scope_id
+                WHERE t.status = 'pending' AND t.created_at >= ?
+                ORDER BY t.created_at ASC
+                LIMIT 10
+                """,
+                (cutoff,),
+            ).fetchall()
+            for r in rows:
+                try:
+                    payload = json.loads(str(r["payload_json"] or "{}"))
+                except Exception:
+                    payload = {}
+                scope_id = str(r["scope_id"] or "")
+                is_group = str(r["scope_type"] or "") == "group" or scope_id.startswith("group:")
+                conv_id = str(r["conversation_id"] or payload.get("conversation_id") or "")
+                if not conv_id and ":" in scope_id:
+                    conv_id = scope_id.split(":", 1)[1]
+                allow_skip = bool(payload.get("allow_semantic_skip", False))
+                is_special = bool(payload.get("is_special", False))
+                explicit = bool(payload.get("explicit", (not is_group) or (not allow_skip and not is_special)))
+                text = str(payload.get("text") or "").strip()
+                # Only replay fresh DM or explicit group @/quote/command turns
+                if not conv_id or not text or (is_group and not explicit):
+                    conn.execute(
+                        "UPDATE inbox_tasks SET status = 'dropped', error = 'orphaned_non_explicit', updated_at = ? WHERE task_id = ?",
+                        (now, str(r["task_id"])),
+                    )
+                    continue
+                conn.execute(
+                    "UPDATE inbox_tasks SET status = 'done', error = 'replayed_after_restart', updated_at = ? WHERE task_id = ?",
+                    (now, str(r["task_id"])),
+                )
+                replays.append(
+                    InboundEvent(
+                        event_id=f"{r['event_id']}:replay:{uuid.uuid4().hex[:6]}",
+                        conversation_id=conv_id,
+                        is_group=is_group,
+                        sender_id=str(payload.get("sender_id") or conv_id),
+                        sender_name=str(payload.get("sender_name") or "用户"),
+                        text=text,
+                        mentioned=is_group and explicit,
+                        group_name=str(r["display_name"] or payload.get("group_name") or ""),
+                        timestamp=now,
+                        source_time=float(r["created_at"] or now),
+                        ingest_mode="live",
+                    )
+                )
+        return replays
+
+    def replay_orphaned_tasks_async(self, max_age_s: float = 60.0) -> int:
+        """Recover and dispatch recent orphaned tasks asynchronously on server startup."""
+        replays = self.recover_orphaned_tasks(max_age_s=max_age_s)
+        for ev in replays:
+            threading.Thread(
+                target=self.handle_event,
+                args=(ev,),
+                daemon=True,
+                name="orphan-replay",
+            ).start()
+        return len(replays)
+
     def handle_event(self, event: InboundEvent) -> ProcessOutcome:
         """Process one inbound event synchronously (safe to run inside worker or directly in CLI/tests)."""
+        with self._inflight_cond:
+            self._inflight_count += 1
+        try:
+            return self._handle_event_inner(event)
+        finally:
+            with self._inflight_cond:
+                self._inflight_count = max(0, self._inflight_count - 1)
+                if self._inflight_count == 0:
+                    self._inflight_cond.notify_all()
+
+    def _handle_event_inner(self, event: InboundEvent) -> ProcessOutcome:
         scope, persona, enabled = self.get_or_create_scope(
             conversation_id=event.conversation_id,
             is_group=event.is_group,
@@ -1300,6 +1410,9 @@ class SessionRuntime:
                             "empty_mention": is_pure_empty_mention,
                             "allow_semantic_skip": allow_semantic_skip,
                             "planner_trigger": planner_trigger or "",
+                            "explicit": bool(explicit_direct),
+                            "conversation_id": scope.conversation_id,
+                            "group_name": scope.display_name,
                         },
                         ensure_ascii=False,
                     ),
@@ -2286,19 +2399,32 @@ class SessionRuntime:
             if scope.scope_type == "group":
                 if loop_res.final_text:
                     self._record_outbound_text(scope.scope_id, loop_res.final_text)
+                is_proactive_turn = planner_trigger in ("group_repeater", "ambient_bubble")
+                # A genuine text reply (even when initiated by ambient_bubble) means the bot
+                # is now actively conversing with `actor.user_id`; refresh their dialog momentum
+                # so an immediate follow-up is not silently dropped by proactive_cooldown.
+                # Repeater chimes stay non-sticky.
+                should_refresh_dialog = (
+                    (not is_proactive_turn)
+                    or (
+                        self.heartflow.mode == "soft"
+                        and planner_trigger == "ambient_bubble"
+                        and bool(loop_res.final_text)
+                    )
+                )
                 self.heartflow.mark_reply(
                     scope.scope_id,
-                    proactive=planner_trigger in ("group_repeater", "ambient_bubble"),
+                    proactive=is_proactive_turn,
                     sender_id=actor.user_id,
+                    refresh_dialog=should_refresh_dialog,
                 )
                 self.heartflow.finish_turn(scope.scope_id, replied=True)
                 with self._rate_lock:
                     # Reset ambient bubble counter on any bot reply so it never fires right after speaking
                     self._ambient_since_probe[scope.scope_id] = 0
-                    if planner_trigger in ("group_repeater", "ambient_bubble"):
-                        # Proactive chimes/bubbles set proactive cooldown and do NOT open sticky follow-up dialog
+                    if is_proactive_turn:
                         self._last_proactive_reply_at[scope.scope_id] = now_done
-                    else:
+                    if should_refresh_dialog:
                         self._active_dialog_until[(scope.scope_id, actor.user_id)] = (
                             now_done + float(self.config.in_dialog_window_s)
                         )
