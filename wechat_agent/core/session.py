@@ -790,6 +790,13 @@ class SessionRuntime:
                 if not text:
                     msg_type = "image"
                 break
+            if it.kind == "file" and it.media_file:
+                media_id = f"botfile_{uuid.uuid4().hex[:8]}"
+                media_summary = f"[文件] {it.media_file}"
+                if not text:
+                    msg_type = "file"
+                    text = media_summary
+                break
         if not text and not media_id:
             return
 

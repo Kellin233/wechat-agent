@@ -218,6 +218,51 @@ def test_unconfigured_sandbox_and_skill_mount(tmp_path: Path) -> None:
     draw_matched = match_triggered_skills(REPO_ROOT / "skills", "画个鹈鹕骑自行车")
     assert "code_sandbox" in [s.name for s in draw_matched]
 
+    # File-sending phrasings should also auto-mount run_code
+    file_matched = match_triggered_skills(REPO_ROOT / "skills", "帮我写个小游戏直接发文件给我")
+    assert "code_sandbox" in [s.name for s in file_matched]
+
+
+def test_run_code_sends_safe_file_attachments_and_blocks_executables(tmp_path: Path) -> None:
+    _SANDBOX_POOL._entries.clear()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sandboxes":
+            return httpx.Response(200, json={"id": "sbx_file"})
+        if request.url.path == "/v1/sandboxes/sbx_file/python/exec":
+            return httpx.Response(200, json={"success": True, "output": "ok\n", "exit_code": 0})
+        if request.url.path == "/v1/sandboxes/sbx_file/filesystem/download":
+            p = request.url.params.get("path", "")
+            if p == "game.html":
+                return httpx.Response(200, content=b"<!doctype html><h1>hi</h1>")
+            if p == "data.csv":
+                return httpx.Response(200, content=b"a,b\n1,2\n")
+            return httpx.Response(404)
+        raise AssertionError(f"Unexpected: {request.method} {request.url}")
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    ctx = _make_ctx(tmp_path)
+    res = _h_run_code(
+        ctx,
+        {
+            "language": "python",
+            "code": "open('game.html','w').write('<h1>hi</h1>')",
+            "output_files": ["game.html", "data.csv", "malware.exe", "script.bat"],
+        },
+        http_client=client,
+    )
+    assert res.ok is True
+    assert res.data["file_count"] == 2
+    assert len(res.outbound_media) == 2
+    assert all(it.kind == "file" for it in res.outbound_media)
+    assert [it.media_file for it in res.outbound_media] == ["game.html", "data.csv"]
+    assert all(it.media_url.startswith("/wechat/agent/media/sfile_") for it in res.outbound_media)
+    assert "malware.exe" in res.display_text and "script.bat" in res.display_text
+    # Ensure files actually exist on disk under media_dir
+    for it in res.outbound_media:
+        stored = it.media_url.removeprefix("/wechat/agent/media/")
+        assert (ctx.config.media_dir / stored).is_file()
+
 
 def test_agent_loop_auto_mounts_skill_scoped_tool_on_followup_turn(tmp_path: Path) -> None:
     from wechat_agent.core.loop import AgentLoop

@@ -44,6 +44,7 @@ JOURNAL_PATH = LOCAL_DIR / "delivered_commands.json"
 IMAGE_KEY_PATH = LOCAL_DIR / "image_key.txt"
 INBOUND_MEDIA_DIR = LOCAL_DIR / "inbound_media"
 STICKER_CACHE_DIR = LOCAL_DIR / "stickers_cache"
+OUTBOUND_FILES_DIR = LOCAL_DIR / "outbound_files"
 JOURNAL_LIMIT = 2_000
 ACK_DELAYS = (0.0, 0.5, 1.0, 2.0, 4.0, 8.0, 8.0)
 RECEIPT_RETRY_SECONDS = 3.0
@@ -145,6 +146,27 @@ def download_sticker_cached(media_url: str, media_file: str) -> Path:
     if not raw:
         raise RuntimeError("empty_sticker_download")
     tmp = target.with_suffix(target.suffix + ".tmp")
+    tmp.write_bytes(raw)
+    tmp.replace(target)
+    return target
+
+
+def download_outbound_file(media_url: str, media_file: str, command_id: str) -> Path:
+    """Download an outbound file attachment while preserving its clean display filename."""
+    safe_cid = re.sub(r"[^a-zA-Z0-9._-]", "_", command_id or "cmd")[:48]
+    dest_dir = OUTBOUND_FILES_DIR / safe_cid
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    raw_name = Path(media_file or "attachment.bin").name
+    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw_name).strip(" .")
+    if not safe_name:
+        safe_name = "attachment.bin"
+    target = dest_dir / safe_name
+    if target.is_file() and target.stat().st_size > 0:
+        return target
+    raw = http_bytes(media_url, timeout=45)
+    if not raw:
+        raise RuntimeError("empty_file_download")
+    tmp = target.with_name(target.name + ".tmp")
     tmp.write_bytes(raw)
     tmp.replace(target)
     return target
@@ -1060,6 +1082,10 @@ def main() -> None:
                             if expected_kind == "image":
                                 if str(row.get("type") or "") == "\u56fe\u7247":
                                     return True
+                            elif expected_kind == "file":
+                                rtype = str(row.get("type") or "")
+                                if rtype in ("\u6587\u4ef6/\u94fe\u63a5/\u5361\u7247", "\u6587\u4ef6"):
+                                    return True
                             else:
                                 raw_c = str(row.get("content") or "")
                                 _, stripped_c = split_group_content(raw_c)
@@ -1186,6 +1212,20 @@ def main() -> None:
                             response = {"status": "success", "message": "group_image_verified"}
                         elif _is_ok(response):
                             response = {"status": "error", "message": "group_image_unverified"}
+                    elif kind == "file" and command.get("mediaUrl"):
+                        media_url = str(command.get("mediaUrl"))
+                        media_file = str(command.get("mediaFile") or "attachment.bin")
+                        local_file = download_outbound_file(media_url, media_file, command_id)
+                        with gui_lock:
+                            gui_inst = get_gui()
+                            if _open_group_ui(gui_inst):
+                                response = gui_inst.send_file(str(local_file), who=None, verify=False)
+                            else:
+                                response = {"status": "error", "message": "group_chat_open_failed"}
+                        if _is_ok(response) and _verify_in_db("file", "", timeout_s=10.0):
+                            response = {"status": "success", "message": "group_file_verified"}
+                        elif _is_ok(response):
+                            response = {"status": "error", "message": "group_file_unverified"}
                     else:
                         with gui_lock:
                             gui_inst = get_gui()
@@ -1197,6 +1237,36 @@ def main() -> None:
                             response = {"status": "success", "message": "group_msg_verified"}
                         elif _is_ok(response):
                             response = {"status": "error", "message": "group_msg_unverified"}
+                elif kind == "file" and command.get("mediaUrl"):
+                    media_url = str(command.get("mediaUrl"))
+                    media_file = str(command.get("mediaFile") or "attachment.bin")
+                    local_file = download_outbound_file(media_url, media_file, command_id)
+                    with gui_lock:
+                        response = get_gui().send_file(str(local_file), display_name, verify=True)
+                    if not _is_ok(response):
+                        error_text = (
+                            str(response.get("message") or "")
+                            if isinstance(response, dict)
+                            else ""
+                        )
+                        if "数据库未确认" in error_text:
+                            time.sleep(2.5)
+                            recent = db.get_messages(conversation_id, limit=12)
+                            confirmed = any(
+                                int(row.get("sort_seq") or 0) > before_sort_seq
+                                and _is_self_row(row)
+                                and str(row.get("type") or "") in ("\u6587\u4ef6/\u94fe\u63a5/\u5361\u7247", "\u6587\u4ef6")
+                                for row in recent
+                            )
+                            if confirmed:
+                                response = {"status": "success", "message": "confirmed_after_wait"}
+                                print("[outbound:late-confirm]", command_id, flush=True)
+                            else:
+                                print("[outbound:retry-fresh-gui]", command_id, flush=True)
+                                with gui_lock:
+                                    response = get_gui(refresh=True).send_file(
+                                        str(local_file), display_name, verify=True
+                                    )
                 elif kind == "image" and command.get("mediaUrl"):
                     media_url = str(command.get("mediaUrl"))
                     media_file = str(command.get("mediaFile") or "sticker.png")

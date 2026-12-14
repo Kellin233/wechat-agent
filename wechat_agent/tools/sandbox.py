@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import posixpath
+import re
 import threading
 import time
 import uuid
@@ -31,8 +32,17 @@ from wechat_agent.types import OutboundItem, ToolResult
 
 MAX_OUTPUT_CHARS = 3500
 MAX_IMAGES = 4
+MAX_FILES = 3
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
+MAX_FILE_BYTES = 15 * 1024 * 1024
 ALLOWED_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
+# Safe non-executable attachment extensions allowed to be sent as WeChat files.
+# Explicitly excludes Windows/OS executables (.exe/.bat/.cmd/.ps1/.vbs/.msi/.dll/.scr/.com/.sh/.lnk).
+ALLOWED_FILE_EXTS = frozenset({
+    ".html", ".htm", ".txt", ".md", ".csv", ".tsv", ".json", ".yaml", ".yml",
+    ".xml", ".py", ".js", ".ts", ".css", ".svg", ".sql", ".log", ".ini",
+    ".pdf", ".docx", ".xlsx", ".pptx", ".zip", ".tar", ".gz",
+})
 
 
 def _truncate(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
@@ -191,6 +201,34 @@ def _save_image_bytes(media_dir: Path, raw: bytes, ext: str = ".png") -> Outboun
     )
 
 
+def _sanitize_display_filename(name: str, ext: str) -> str:
+    stem = Path(name).stem
+    clean_stem = re.sub(r"[^a-zA-Z0-9._\-\u4e00-\u9fff]+", "_", stem).strip("._-")
+    if not clean_stem:
+        clean_stem = "attachment"
+    return f"{clean_stem[:60]}{ext.lower()}"
+
+
+def _save_file_bytes(media_dir: Path, raw: bytes, original_name: str) -> OutboundItem | None:
+    if not raw or len(raw) > MAX_FILE_BYTES:
+        return None
+    ext = Path(original_name).suffix.lower()
+    if ext not in ALLOWED_FILE_EXTS:
+        return None
+    display_name = _sanitize_display_filename(original_name, ext)
+    # Keep disk/URL filename strictly ASCII-safe & unique while preserving human display_name in media_file
+    ascii_stem = re.sub(r"[^a-zA-Z0-9_-]+", "_", Path(display_name).stem).strip("_") or "file"
+    stored_name = f"sfile_{uuid.uuid4().hex[:10]}_{ascii_stem[:28]}{ext}"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    out_path = media_dir / stored_name
+    out_path.write_bytes(raw)
+    return OutboundItem(
+        kind="file",
+        media_url=f"/wechat/agent/media/{stored_name}",
+        media_file=display_name,
+    )
+
+
 def _extract_ipython_images(payload: dict[str, Any], media_dir: Path) -> list[OutboundItem]:
     items: list[OutboundItem] = []
     data = payload.get("data")
@@ -239,7 +277,7 @@ def _extract_ipython_images(payload: dict[str, Any], media_dir: Path) -> list[Ou
     return items
 
 
-def _download_output_images(
+def _download_output_artifacts(
     client: httpx.Client,
     *,
     base_url: str,
@@ -247,17 +285,25 @@ def _download_output_images(
     sandbox_id: str,
     output_files: list[str],
     media_dir: Path,
-    existing_count: int,
-) -> list[OutboundItem]:
+    existing_image_count: int,
+) -> tuple[list[OutboundItem], list[str]]:
     items: list[OutboundItem] = []
+    rejected: list[str] = []
+    img_count = existing_image_count
+    file_count = 0
     for raw_path in output_files:
-        if existing_count + len(items) >= MAX_IMAGES:
-            break
         rel = _validate_rel_workspace_path(raw_path)
         if not rel:
             continue
         ext = Path(rel).suffix.lower()
-        if ext not in ALLOWED_IMAGE_EXTS:
+        is_img = ext in ALLOWED_IMAGE_EXTS
+        is_file = ext in ALLOWED_FILE_EXTS
+        if not is_img and not is_file:
+            rejected.append(Path(rel).name)
+            continue
+        if is_img and img_count >= MAX_IMAGES:
+            continue
+        if is_file and file_count >= MAX_FILES:
             continue
         try:
             resp = client.get(
@@ -268,12 +314,19 @@ def _download_output_images(
             )
             if resp.status_code != 200:
                 continue
-            item = _save_image_bytes(media_dir, resp.content, ext=ext)
-            if item is not None:
-                items.append(item)
+            if is_img:
+                item = _save_image_bytes(media_dir, resp.content, ext=ext)
+                if item is not None:
+                    items.append(item)
+                    img_count += 1
+            else:
+                item = _save_file_bytes(media_dir, resp.content, original_name=Path(rel).name)
+                if item is not None:
+                    items.append(item)
+                    file_count += 1
         except Exception:
             continue
-    return items
+    return items, rejected
 
 
 def _exec_once(
@@ -478,20 +531,23 @@ def _h_run_code(
         exec_ms = payload.get("execution_time_ms")
 
         outbound_media: list[OutboundItem] = []
+        rejected_files: list[str] = []
         if language == "python":
             outbound_media.extend(_extract_ipython_images(payload, cfg.media_dir))
         if output_files:
-            outbound_media.extend(
-                _download_output_images(
-                    client,
-                    base_url=base_url,
-                    token=token,
-                    sandbox_id=sandbox_id,
-                    output_files=output_files,
-                    media_dir=cfg.media_dir,
-                    existing_count=len(outbound_media),
-                )
+            extra_items, rejected_files = _download_output_artifacts(
+                client,
+                base_url=base_url,
+                token=token,
+                sandbox_id=sandbox_id,
+                output_files=output_files,
+                media_dir=cfg.media_dir,
+                existing_image_count=len(outbound_media),
             )
+            outbound_media.extend(extra_items)
+
+        img_items = [it for it in outbound_media if it.kind == "image"]
+        file_items = [it for it in outbound_media if it.kind == "file"]
 
         out_text = _truncate(raw_output)
         err_text = _truncate(raw_error, limit=1800)
@@ -503,8 +559,13 @@ def _h_run_code(
             parts.append(f"输出：\n{out_text}")
         if err_text:
             parts.append(f"错误：\n{err_text}")
-        if outbound_media:
-            parts.append(f"已生成 {len(outbound_media)} 张图片并自动附带发送到聊天中。")
+        if img_items:
+            parts.append(f"已生成 {len(img_items)} 张图片并自动附带发送到聊天中。")
+        if file_items:
+            names = "、".join(it.media_file for it in file_items)
+            parts.append(f"已生成 {len(file_items)} 个文件（{names}）并自动作为附件发送到聊天中。")
+        if rejected_files:
+            parts.append(f"以下文件因安全后缀限制未发送：{', '.join(rejected_files)}")
         if not parts:
             parts.append("执行完成（无标准输出）。" if success else "执行失败（无错误详情）。")
 
@@ -518,7 +579,8 @@ def _h_run_code(
                 "execution_time_ms": exec_ms,
                 "output": out_text,
                 "error": err_text,
-                "image_count": len(outbound_media),
+                "image_count": len(img_items),
+                "file_count": len(file_items),
             },
             display_text=summary_text,
             llm_summary=summary_text,
@@ -561,7 +623,7 @@ def register_sandbox_tools(registry: ToolRegistry) -> None:
                 "在独立隔离的 Docker 沙箱容器（Shipyard Neo）中运行代码并返回真实输出。"
                 "支持 python（持久 IPython 内核，预装 numpy/pandas/matplotlib/Pillow/opencv 与中文字体，"
                 "调用 plt.show() 会自动把图片发到群里）、javascript（Node.js）与 shell。"
-                "也可通过 input_media_id 把当前聊天里的图片传进 /workspace 处理，或通过 output_files 回传保存的图片。"
+                "也可通过 input_media_id 把当前聊天里的图片传进 /workspace 处理，或通过 output_files 回传保存的图片或安全文件附件（如 .html/.csv/.txt/.md/.json/.py/.pdf/.xlsx/.zip）。"
             ),
             parameters_schema={
                 "type": "object",
@@ -582,7 +644,7 @@ def register_sandbox_tools(registry: ToolRegistry) -> None:
                     "output_files": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "可选：脚本保存在 /workspace 下的相对图片路径列表（如 ['out.png']），自动发回聊天",
+                        "description": "可选：脚本保存在 /workspace 下的相对图片或安全文件路径列表（如 ['out.png', 'game.html', 'report.csv']），自动作为图片或微信文件附件发回聊天",
                     },
                     "timeout_s": {
                         "type": "integer",
