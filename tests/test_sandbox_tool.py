@@ -213,3 +213,53 @@ def test_unconfigured_sandbox_and_skill_mount(tmp_path: Path) -> None:
     assert "code_sandbox" in names
     mounted_tools = [t for s in matched for t in s.tools]
     assert "run_code" in mounted_tools
+
+    # Natural drawing phrasings like "画个鹈鹕骑自行车" should also auto-mount run_code
+    draw_matched = match_triggered_skills(REPO_ROOT / "skills", "画个鹈鹕骑自行车")
+    assert "code_sandbox" in [s.name for s in draw_matched]
+
+
+def test_agent_loop_auto_mounts_skill_scoped_tool_on_followup_turn(tmp_path: Path) -> None:
+    from wechat_agent.core.loop import AgentLoop
+    from wechat_agent.types import LLMResponse, ToolCall
+
+    ctx = _make_ctx(tmp_path, bay_url="")
+
+    class _FollowupProvider:
+        def __init__(self) -> None:
+            self.n = 0
+
+        def chat(
+            self,
+            *,
+            instructions: str,
+            messages: Any,
+            tools: Any = (),
+            timeout_s: float = 40.0,
+            session_key: str = "",
+        ) -> LLMResponse:
+            self.n += 1
+            if self.n == 1:
+                return LLMResponse(
+                    tool_calls=(
+                        ToolCall(call_id="c1", name="run_code", arguments={"code": "print(1)"}),
+                    ),
+                    finish_reason="tool_calls",
+                )
+            return LLMResponse(content="done")
+
+    loop = AgentLoop(provider=_FollowupProvider(), registry=ctx.registry, db=ctx.db, config=ctx.config)
+    res = loop.run(
+        scope=ctx.scope,
+        actor=ctx.actor,
+        memory=ctx.memory,
+        instructions="你是助手",
+        messages=[{"role": "user", "content": "再来一张"}],
+        persisted_user_message={"role": "user", "content": "再来一张"},
+        allow_tools=True,
+        mounted_tools=frozenset(),  # Simulate a follow-up with no keyword trigger
+    )
+    # Tool MUST be authorized and executed (not rejected as '当前未激活'); it only fails because bay_url=""
+    assert res.tool_calls_executed == 1
+    assert res.tool_traces[0].authorized is True
+    assert res.tool_traces[0].error == "sandbox_not_configured"

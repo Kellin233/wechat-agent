@@ -200,6 +200,23 @@ class AgentLoop:
                         call_error = deny_reason
                         payload = {"ok": False, "error": deny_reason}
                     else:
+                        # Auto-mount a declared skill-scoped LLM tool if the model invokes it directly
+                        # (e.g. on a follow-up turn like "draw another one" after using it previously).
+                        # Never bypasses admin_only, expose_to_llm, disabled_tools, or allow_tools=False.
+                        if (
+                            allow_tools
+                            and spec.expose_to_llm
+                            and spec.skill_scoped
+                            and not spec.admin_only
+                            and tc.name not in active_mounted
+                        ):
+                            active_mounted.add(tc.name)
+                            allowed_schemas = self._registry.llm_tool_schemas(
+                                scope=scope,
+                                actor=actor,
+                                db=self._db,
+                                mounted_tools=frozenset(active_mounted),
+                            )
                         ok, reason = self._registry.check_authorized(
                             spec,
                             scope=scope,
