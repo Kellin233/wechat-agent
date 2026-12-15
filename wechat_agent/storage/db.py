@@ -11,6 +11,27 @@ from typing import Iterator
 
 
 SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS api_usage (
+    id INTEGER PRIMARY KEY,
+    started REAL NOT NULL,
+    day TEXT NOT NULL,
+    scope_id TEXT NOT NULL,
+    persona TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    inputs INTEGER NOT NULL DEFAULT 0,
+    cached INTEGER NOT NULL DEFAULT 0,
+    outputs INTEGER NOT NULL DEFAULT 0,
+    units REAL NOT NULL DEFAULT 0,
+    nano INTEGER NOT NULL,
+    status TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS usage_period ON api_usage(day,scope_id);
+CREATE TABLE IF NOT EXISTS budget_alerts (
+    period TEXT NOT NULL, scope_id TEXT NOT NULL, threshold INTEGER NOT NULL,
+    PRIMARY KEY(period,scope_id,threshold)
+);
 CREATE TABLE IF NOT EXISTS scopes (
     scope_id        TEXT PRIMARY KEY,
     scope_type      TEXT NOT NULL,
@@ -145,6 +166,15 @@ CREATE TABLE IF NOT EXISTS outbound_commands (
 );
 CREATE INDEX IF NOT EXISTS idx_outbound_status
     ON outbound_commands (status, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_console_received ON normalized_messages(is_bot,created_at DESC,id DESC);
+CREATE INDEX IF NOT EXISTS idx_console_sent ON outbound_commands(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_normalized_outbound ON normalized_messages(outbound_command_id) WHERE is_bot=1;
+CREATE TABLE IF NOT EXISTS outbound_senders (
+    command_id TEXT PRIMARY KEY REFERENCES outbound_commands(command_id) ON DELETE CASCADE,
+    account_id TEXT NOT NULL,
+    nickname TEXT NOT NULL,
+    persona TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS known_members (
     scope_id        TEXT NOT NULL,

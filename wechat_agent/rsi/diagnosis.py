@@ -1372,7 +1372,7 @@ def run_diagnosis_batch(
                 messages=[{"role": "user", "content": user_payload}],
                 tools=(),
                 timeout_s=timeout_s,
-                session_key="offline:diagnosis",
+                session_key="offline:diagnosis:" + scope_id,
             )
         except Exception as exc:
             errors.append(f"provider_error:{type(exc).__name__}")

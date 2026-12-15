@@ -19,6 +19,11 @@ import winreg
 from pathlib import Path
 
 from PIL import Image
+
+if __package__:
+    from .voice import VoiceChat, attach_voice, send_clips
+else:
+    from voice import VoiceChat, attach_voice, send_clips
 from wechatauto import MediaDownloader, WeChatDB
 from wechatauto.db import Listener
 from wechatauto.guia import WeChatGUI
@@ -40,7 +45,9 @@ except Exception as _rhythm_exc:
 
 
 MUTEX_NAME = "Global\\WechatResonanceAdapter"
-LOCAL_DIR = Path(__file__).resolve().parent / ".local"
+TEST_TARGET = os.environ.get("WECHAT_VOICE_TEST_PEER", "").strip()
+LOCAL_DIR = (Path(os.environ["AGENT_DATA_DIR"]) / "adapter" if TEST_TARGET
+             else Path(__file__).resolve().parent / ".local")
 JOURNAL_PATH = LOCAL_DIR / "delivered_commands.json"
 IMAGE_KEY_PATH = LOCAL_DIR / "image_key.txt"
 INBOUND_MEDIA_DIR = LOCAL_DIR / "inbound_media"
@@ -57,12 +64,14 @@ MAX_UPLOAD_IMAGE_SIDE = 1280
 # without a TLS close_notify. Python 3.12 + OpenSSL 3 reports that as
 # SSLEOFError by default. Ignore only that shutdown framing defect; certificate
 # and hostname verification remain fully enabled.
-HTTP_SSL_CONTEXT = ssl.create_default_context()
-if hasattr(ssl, "OP_IGNORE_UNEXPECTED_EOF"):
+HTTP_SSL_CONTEXT = None if TEST_TARGET else ssl.create_default_context()
+if HTTP_SSL_CONTEXT is not None and hasattr(ssl, "OP_IGNORE_UNEXPECTED_EOF"):
     HTTP_SSL_CONTEXT.options |= ssl.OP_IGNORE_UNEXPECTED_EOF
 
 
 def user_setting(name: str, default: str = "") -> str:
+    if TEST_TARGET:
+        return os.environ.get(name, default)
     # Prefer live HKCU\Environment so config updates take effect on adapter restart
     # even when a long-lived supervisor.py process holds older inherited env vars.
     try:
@@ -88,6 +97,8 @@ def required_setting(name: str) -> str:
 BRIDGE = required_setting("WECHAT_BRIDGE_URL").rstrip("/")
 TOKEN = required_setting("WECHAT_AGENT_TOKEN")
 TARGET = required_setting("WECHAT_TARGET")
+if TEST_TARGET and (TARGET != TEST_TARGET or BRIDGE != "http://127.0.0.1:8787" or TARGET.endswith("@chatroom") != bool(os.getenv("WECHAT_TEST_GROUP"))):
+    raise RuntimeError("Invalid local DM test settings")
 IMAGE_BATCH_SIZE = max(1, min(9, int(user_setting("WECHAT_IMAGE_BATCH_SIZE", "9") or "9")))
 FORWARD_STAGING_CHAT = user_setting("WECHAT_FORWARD_STAGING_CHAT", "\u6587\u4ef6\u4f20\u8f93\u52a9\u624b").strip()
 FORWARD_ENABLED = user_setting("WECHAT_FORWARD_ENABLED", "1").strip().lower() not in ("0", "false", "off", "no")
@@ -1385,8 +1396,12 @@ def _is_supported_msg_type(msg_type: str) -> bool:
     )
 
 
-def main() -> None:
-    db = WeChatDB()
+def main(*, db=None, stop=None, ready=None, managed=None, report=None) -> None:
+    if managed is not None and (not TEST_TARGET or TARGET not in managed):
+        raise ValueError("Missing managed target")
+    targets = frozenset(managed) if managed is not None else {TARGET}
+    stop = stop or threading.Event()
+    db = db if db is not None else WeChatDB()
     self_info = db.get_self_info()
     target_name = db.get_nickname(TARGET) or TARGET
 
@@ -1665,6 +1680,13 @@ def main() -> None:
                         if n
                     ]
                     mentioned = any(f"@{bn}" in clean_text for bn in bot_mention_names)
+                    if TEST_TARGET:
+                        if not sender_wxid or sender_wxid == self_username:
+                            continue
+                        if not managed:
+                            mentioned = msg_type == "文本"
+                        elif not managed[conv_id]["all"] and not mentioned:
+                            continue
                     mentioned_uids = _resolve_mentioned_user_ids(
                         clean_text,
                         m_map,
@@ -1683,7 +1705,7 @@ def main() -> None:
                         "senderAliases": sender_aliases,
                         "mentioned": mentioned,
                         "mentionedUserIds": mentioned_uids,
-                        "botGroupNick": bot_group_nick,
+                        "botGroupNick": bot_group_nick or self_nick,
                         "serverMsgId": server_msg_id,
                         "sourceTime": source_time,
                         "ingestMode": "live",
@@ -1691,6 +1713,7 @@ def main() -> None:
                         "rawPayload": stripped_raw[:120000],
                         "accountId": self_username,
                     }
+                    attach_voice(payload, msg, db, downloader, http_json)
                     if media_kind:
                         payload["mediaKind"] = media_kind
                     if img_b64:
@@ -1719,9 +1742,9 @@ def main() -> None:
                 raw_dm = str(msg.get("content") or "").strip()
                 dm_base = {
                     "eventId": event_id,
-                    "conversationId": TARGET,
-                    "senderId": TARGET,
-                    "senderName": target_name,
+                    "conversationId": conv_id,
+                    "senderId": conv_id,
+                    "senderName": managed[conv_id]["name"] if managed else target_name,
                     "serverMsgId": server_msg_id,
                     "sourceTime": source_time,
                     "ingestMode": "live",
@@ -1729,7 +1752,11 @@ def main() -> None:
                     "rawPayload": raw_dm[:48000],
                     "accountId": self_username,
                 }
-                if msg_type == "\u6587\u672c":
+                if msg_type == "语音":
+                    payload = {**dm_base, "text": "[语音]"}
+                    attach_voice(payload, msg, db, downloader, http_json)
+                    retry_json("POST", "/wechat/agent/events", payload, timeout=25, attempts=4)
+                elif msg_type == "\u6587\u672c":
                     text = raw_dm
                     if not text:
                         continue
@@ -1771,6 +1798,7 @@ def main() -> None:
                     ):
                         dm_raw_payload = ""
                     payload = {**dm_base, "rawPayload": dm_raw_payload, "text": text or f"[{msg_type}]"}
+                    attach_voice(payload, msg, db, downloader, http_json)
                     result = retry_json("POST", "/wechat/agent/events", payload, timeout=12, attempts=5)
                     print(
                         "[inbound:card]",
@@ -1784,20 +1812,26 @@ def main() -> None:
             finally:
                 inbound_queue.task_done()
 
-    def on_message(msg, listener) -> None:
+    def on_message(msg, listener, peer=TARGET) -> None:
+        if stop.is_set():
+            return
+        if TEST_TARGET and msg.get("type") not in ("文本", "语音"):
+            return
         sender_username = str(msg.get("sender_username") or "")
         sender_id = int(msg.get("sender_id") or 0)
         if sender_id == 2 or (self_username and sender_username == self_username):
             return
-        if sender_username and sender_username != TARGET:
+        if sender_username and sender_username != peer:
             return
         msg_type = str(msg.get("type") or "")
         if not _is_supported_msg_type(msg_type):
             return
-        inbound_queue.put({"_is_group": False, "_conv_id": TARGET, "_msg": dict(msg)})
+        inbound_queue.put({"_is_group": False, "_conv_id": peer, "_msg": dict(msg)})
 
     def make_group_callback(room_id: str):
         def on_group_message(msg, _listener) -> None:
+            if stop.is_set() or (TEST_TARGET and msg.get("type") != "文本"):
+                return
             sender_username = str(msg.get("sender_username") or "")
             sender_id = int(msg.get("sender_id") or 0)
             if self_username and sender_username == self_username:
@@ -1811,13 +1845,29 @@ def main() -> None:
 
         return on_group_message
 
+    desktop_ready = threading.Event()
+    desktop_failed = threading.Event()
+    if managed:
+        from .managed import DesktopSender
+        sender = DesktopSender(stop, report or (lambda *_: None))
+
     def outbound_loop() -> None:
-        get_gui()
+        if managed:
+            try:
+                if not sender.connect():
+                    raise RuntimeError("Desktop unavailable")
+            except Exception:
+                desktop_failed.set()
+                return
+            finally:
+                desktop_ready.set()
+        if not TEST_TARGET:
+            get_gui()
         print("[outbound] sender ready", flush=True)
 
-        while True:
+        while not stop.is_set():
             try:
-                packet = http_json("GET", "/wechat/agent/next", timeout=35)
+                packet = http_json("GET", "/wechat/agent/next?wait=1" if TEST_TARGET else "/wechat/agent/next", timeout=35)
                 command = packet.get("command")
                 if not command:
                     continue
@@ -1828,8 +1878,12 @@ def main() -> None:
                 text = str(command.get("text") or "")
 
                 with groups_lock:
-                    is_allowed = (conversation_id == TARGET) or (conversation_id in enabled_groups)
+                    is_allowed = (conversation_id in targets) or (conversation_id in enabled_groups)
                     cached_gname = group_names.get(conversation_id, "")
+
+                if TEST_TARGET and (conversation_id not in targets or kind not in ("voice", "text")):
+                    acknowledge(command_id, False, "outside_voice_test")
+                    continue
 
                 if not is_allowed:
                     print("[outbound:reject]", conversation_id, flush=True)
@@ -1842,6 +1896,10 @@ def main() -> None:
                     continue
 
                 display_name = cached_gname or db.get_nickname(conversation_id) or conversation_id
+                if managed and (stop.is_set() or db.wxid != managed[conversation_id]["account"]
+                                or display_name != managed[conversation_id]["name"]):
+                    acknowledge(command_id, False, "managed_target_changed")
+                    continue
                 print(
                     "[outbound]",
                     command_id,
@@ -1876,7 +1934,10 @@ def main() -> None:
                                 continue
                             if not _is_self_row(row):
                                 continue
-                            if expected_kind == "image":
+                            if expected_kind == "voice":
+                                if row.get("type") in ("语音", "voice"):
+                                    matched_n += 1
+                            elif expected_kind == "image":
                                 if str(row.get("type") or "") == "\u56fe\u7247":
                                     matched_n += 1
                             elif expected_kind == "file":
@@ -1962,6 +2023,13 @@ def main() -> None:
                                 return _title_matches_group(cur_t)
                         return _title_matches_group(fallback_label)
 
+                    if TEST_TARGET:
+                        expected = managed[conversation_id]["name"] if managed else os.environ.get("WECHAT_TEST_GROUP")
+                        if not uia or g_name != expected:
+                            return False
+                        return (uia.current_chat() == g_name or
+                                (uia.open_chat(g_name, section="群聊") and uia.current_chat() == g_name))
+
                     # 1. Already on this group?
                     if uia is not None:
                         cur = (uia.current_chat() or "").strip()
@@ -2014,6 +2082,75 @@ def main() -> None:
                     return False
 
                 is_group_conv = conversation_id.endswith("@chatroom")
+
+                if managed:
+                    deadline = float(command["createdAt"]) + 30
+                    if report:
+                        sender.report = lambda stage, count: report(stage, count, command_id)
+                    try:
+                        if stop.is_set() or time.time() >= deadline:
+                            acknowledge(command_id, False, "managed_expired")
+                            continue
+                        clips = []
+                        if kind == "voice":
+                            names = json.loads(command["mediaFile"])
+                            if (not isinstance(names, list) or len(names) != 1
+                                    or not re.fullmatch(r"voice_[0-9a-f]{32}\.wav", names[0])):
+                                raise ValueError("Invalid voice manifest")
+                            clips = [http_bytes("/wechat/agent/media/" + names[0])]
+                        result = sender.send(display_name, is_group_conv, text, clips, deadline)
+                        if result in ("verify", "uncertain"):
+                            sender.report("确认发送", sender.recoveries)
+                            if not _verify_in_db(kind, text, timeout_s=5.0):
+                                error = "voice_delivery_uncertain" if clips else "managed_text_unverified"
+                                acknowledge(command_id, False, error)
+                                continue
+                        elif result != "confirmed":
+                            acknowledge(command_id, False, result)
+                            continue
+                        journal.remember(command_id)
+                        receipt_wake.set()
+                    except Exception as exc:
+                        acknowledge(command_id, False, "managed_" + kind + "_" + type(exc).__name__)
+                    finally:
+                        if not sender.blocked:
+                            sender.report("已连接", sender.recoveries)
+                    continue
+
+                if kind == "voice":
+                    desktop = None
+                    try:
+                        names = json.loads(command["mediaFile"])
+                        if not isinstance(names, list) or not 1 <= len(names) <= 4 or not all(
+                            re.fullmatch(r"voice_[0-9a-f]{32}\.wav", name) for name in names
+                        ):
+                            raise ValueError("invalid voice files")
+                        clips = [http_bytes("/wechat/agent/media/" + name) for name in names]
+                        with gui_lock:
+                            gui = get_gui()
+                            ui = gui._get_uia()
+                            if ui is None:
+                                raise RuntimeError("UIA unavailable")
+                            if is_group_conv:
+                                if not _open_group_ui(gui):
+                                    raise RuntimeError("group unavailable")
+                                target = ui.current_chat()
+                            else:
+                                target = display_name
+                                if not ui.open_chat(target):
+                                    raise RuntimeError("DM unavailable")
+                            desktop = VoiceChat(ui, target)
+                            send_clips(desktop, clips)
+                        journal.remember(command_id)
+                        receipt_wake.set()
+                        continue
+                    except Exception as exc:
+                        print("[voice:output]", type(exc).__name__, flush=True)
+                        if desktop is not None and desktop.submitted:
+                            acknowledge(command_id, False, "voice_delivery_uncertain")
+                            continue
+                        # No voice was submitted. Use the ordinary verified text path once.
+                        kind = "text"
 
                 if is_group_conv:
                     if kind == "forward_bundle":
@@ -2380,9 +2517,31 @@ def main() -> None:
     )
     inbound_thread.start()
 
-    listener = Listener(db, interval=0.3)
-    listener.add_listener(TARGET, on_message)
-    listener.start()
+    if TEST_TARGET:
+        mark = int(os.environ.get("WECHAT_TEST_START_SEQ") or 0)
+        listener = Listener(db, interval=0.15 if managed else 0.3, watermark={TARGET: mark} if mark else None,
+                            watermark_file="")
+    else:
+        listener = Listener(db, interval=0.3)
+    if managed:
+        from functools import partial
+        for peer, settings in managed.items():
+            if peer.endswith("@chatroom"):
+                group_names[peer] = settings["name"]
+                group_unnamed[peer] = False
+                enabled_groups.add(peer)
+                listener.add_listener(peer, make_group_callback(peer))
+            else:
+                listener.add_listener(peer, partial(on_message, peer=peer))
+    elif TEST_TARGET and TARGET.endswith("@chatroom"):
+        group_names[TARGET] = os.environ["WECHAT_TEST_GROUP"]
+        group_unnamed[TARGET] = False
+        enabled_groups.add(TARGET)
+        listener.add_listener(TARGET, make_group_callback(TARGET))
+    else:
+        listener.add_listener(TARGET, on_message)
+    if not managed:
+        listener.start()
     print("[listener] active for", TARGET, flush=True)
 
     def sync_group_listeners(new_enabled: set[str]) -> None:
@@ -2404,6 +2563,8 @@ def main() -> None:
                 print("[groups] detached", room_id, group_names.get(room_id, ""), flush=True)
 
     def run_heartbeat_once(startup: bool) -> None:
+        if TEST_TARGET:
+            return
         with groups_lock:
             cur_enabled = set(enabled_groups)
         groups_payload, g_names, g_members, g_member_aliases, g_unnamed = collect_groups(
@@ -2463,19 +2624,28 @@ def main() -> None:
         daemon=True,
     )
     worker.start()
+    if managed:
+        if not desktop_ready.wait(15) or desktop_failed.is_set():
+            stop.set()
+            raise TimeoutError("Desktop initialization failed")
+        if stop.is_set():
+            return
+        listener.start()
 
     hb_worker = threading.Thread(
         target=heartbeat_loop,
         name="wechat-heartbeat",
         daemon=True,
     )
-    hb_worker.start()
+    if not TEST_TARGET:
+        hb_worker.start()
+    if ready is not None:
+        ready()
 
     stall_since: dict[str, tuple[int, float]] = {}
     last_wd_check = time.time()
     try:
-        while True:
-            time.sleep(1)
+        while not stop.wait(1):
             now_wd = time.time()
             if (now_wd - last_wd_check) < 15.0:
                 continue
@@ -2484,12 +2654,15 @@ def main() -> None:
             l_th = getattr(listener, "_thread", None)
             if l_th is not None and not l_th.is_alive():
                 print("[watchdog] listener thread stopped unexpectedly; exiting for restart", flush=True)
+                if TEST_TARGET:
+                    stop.set()
+                    break
                 os._exit(2)
             # Watchdog 2: WeChatDB has newer messages than listener watermark for >45s with idle queue
             try:
                 wm_map = listener.watermark
                 with groups_lock:
-                    watch_cids = [TARGET, *sorted(attached_groups)]
+                    watch_cids = [*targets, *sorted(attached_groups)]
                 for cid in watch_cids:
                     rows = db.get_messages(cid, limit=1)
                     if not rows:
@@ -2505,13 +2678,25 @@ def main() -> None:
                                 f"[watchdog] listener stalled on {cid}: wm={cur_wm} latest={latest_seq} for {now_wd - prev[1]:.0f}s; exiting for restart",
                                 flush=True,
                             )
+                            if TEST_TARGET:
+                                stop.set()
+                                break
                             os._exit(2)
                     else:
                         stall_since.pop(cid, None)
             except Exception:
                 pass
     except KeyboardInterrupt:
+        stop.set()
+    finally:
         listener.stop()
+        if TEST_TARGET:
+            worker.join()
+            if managed:
+                sender.close()
+            for cid in journal.pending_receipts():
+                if acknowledge_once(cid):
+                    journal.mark_acknowledged(cid)
         print("[adapter] stopped", flush=True)
 
 
