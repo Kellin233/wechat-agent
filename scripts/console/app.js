@@ -4,10 +4,11 @@ const token = location.hash.slice(1) || sessionStorage.getItem('login') || '';
 history.replaceState(null,'','/');
 sessionStorage.setItem('login', token);
 document.body.classList.toggle('dark',localStorage.dark==='1');
-const tabs=['运行概览','会话管理','人设与音色','模拟聊天','费用与预算','运行记录','系统设置'];
+const tabs=['运行概览','会话管理','人设与音色','模拟聊天','费用与预算','运行记录','系统设置','权限管理'];
 const icons=['M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z','M4 17V5h16v12H9l-5 4zM8 9h8M8 13h5','M3 10v4M7 6v12M12 3v18M17 6v12M21 10v4','M9 3h6M12 3v4M4 7h16v13H4zM8 12v2M16 12v2M1 12v4M23 12v4','M4 3v18h17M9 15V9M14 15V4M19 15v-4','M4 3h16v18H4zM8 8h8M8 12h8M8 16h4','M3 6h8m4 0h6M3 12h3m4 0h11M3 18h10m4 0h4M11 4v4h4V4zM6 10v4h4v-4zM13 16v4h4v-4z'];
 const states={stopped:'已停止',running:'运行中',starting:'正在连接',stopping:'正在停止',pausing:'正在暂停',paused:'已暂停'};
 const names={klee:'可莉',keqing:'刻晴',assistant:'助手'}, labels={longhuhu_v3:'龙呼呼 · 童声',longanhuan:'龙安欢 · 元气女声',longanyang:'龙安洋 · 阳光男声'};
+icons.push('M12 2l8 3v6q0 7-8 11-8-4-8-11V5zM8 11l3 3 5-6');
 let tab=0,cfg,info,clones,dirty=false,selected,results={},timer,loading=false;
 let people={},library={},drafts={},creating=false,logPages=[null],selectedDate,logPeer='';
 const esc=x=>String(x??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'","&#39;");
@@ -45,8 +46,9 @@ function header(){
 function render(){
  header();$('h1').textContent=tabs[tab];
  $('nav').innerHTML=tabs.map((s,i)=>'<button data-act="tab'+i+'" class="'+(i===tab?'active':'')+'"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="'+icons[i]+'"/></svg>'+s+'</button>').join('');
- page.innerHTML=[overview,peers,voices,simulate,costs,logs,settings][tab]();
+ page.innerHTML=[overview,peers,voices,simulate,costs,logs,settings,permissions][tab]();
  if(tab===0||tab===5)page.insertAdjacentHTML(tab===0?'beforeend':'afterbegin',activity());
+ if(tab===7)refreshPermissions().catch(e=>toast(e.message));
  if(tab===4)report().catch(e=>toast(e.message));
  if(tab===5)refreshRecords().catch(e=>toast(e.message));
 }
@@ -55,7 +57,7 @@ function overview(){
  const n=enabled().length,active=info.state==='running';
  const hero='<section class="hero">'+scene+'<small>WECHAT AGENT</small><h2>'+(active?'正在监听 '+n+' 个会话':idle()?'自动回复'+states[info.state]:states[info.state])+'</h2><p>'+(!n?'选择允许回复的好友或群聊，开启你的第一次对话。':esc(cfg.account)+' · '+n+' 个会话已启用')+'</p>'+row(idle()?btn(n?'start':'tab1',n?(info.state==='paused'?'恢复回复':'启动回复'):'配置会话','primary')+btn('tab3','模拟聊天'):(active?btn('pause','暂停回复','primary'):'')+btn('stop','停止服务'))+'</section>';
  const stat=(s,n,d)=>'<section class="card"><p>'+s+'</p><div class="stat">'+n+'</div><small>'+d+'</small></section>';
- return hero+'<div class="cards">'+stat('今日已回复',(info.sent.text||0)+(info.sent.voice||0)+'<em>条</em>','文字 '+(info.sent.text||0)+'　语音 '+(info.sent.voice||0))+stat('今日费用',money(info.daily[info.day]||0),'每日预算 ¥'+esc(cfg.daily))+stat('本月费用',money(info.month),'本月调用 '+info.calls+' 次')+'</div><div class="grid">'+card(between('<h2>近七日费用</h2>'+btn('tab4','用量明细 ↗'))+chart()+'<small>北京时间 · 按 API 标价折算，含预留</small>')+card(between('<h2>连接状态</h2>'+btn('devices','检测设备'))+'<div>'+line('微信账号',active?cfg.account:'监听未连接')+line(cfg.model,info.llm?'密钥已配置':'待配置')+line('阿里云百炼',info.tts?'密钥已配置':'待配置')+line('虚拟麦克风',info.cable)+'</div>')+'</div>';
+ return hero+'<div class="cards">'+stat('今日已回复',(info.sent.text||0)+(info.sent.voice||0)+'<em>条</em>','文字 '+(info.sent.text||0)+'　语音 '+(info.sent.voice||0))+stat('今日费用',money(info.daily[info.day]||0),'每日预算 ¥'+esc(cfg.daily))+stat('本月费用',money(info.month),'本月调用 '+info.calls+' 次')+'</div><div class="grid">'+card(between('<h2>近七日费用</h2>'+btn('tab4','用量明细 ↗'))+chart()+'<small>北京时间 · 按 API 标价折算，含预留</small>')+card(between('<h2>连接状态</h2>'+btn('devices','检测设备'))+'<div>'+line('微信账号',active?cfg.account:'监听未连接')+line(cfg.model==='environment'?'原版模型':cfg.model,info.llm?'密钥已配置':'待配置')+line('阿里云百炼',info.tts?'密钥已配置':'待配置')+line('虚拟麦克风',info.cable)+'</div>')+'</div>';
 }
 function chart(){
  const days=Array.from({length:7},(_,i)=>new Date(Date.parse(info.day)-(6-i)*86400000).toISOString().slice(0,10));
@@ -74,7 +76,7 @@ function peers(){
  return card(between('<h2>添加白名单</h2>'+chip(enabled().length+' 个已启用'))+'<p>搜索会读取当前登录微信的联系人和群名。新会话默认关闭，请逐个确认。</p>'+row('<input id="query" placeholder="好友备注、昵称或群名" style="flex:1">'+btn('search','搜索微信','primary'))+'<div id="results"></div>')+
  (cfg.peers.length?cfg.peers.map((p,i)=>{
  const path='peers.'+i+'.',group=p.id.endsWith('@chatroom');
- return card(between('<div><h2>'+esc(p.name)+'</h2><small>'+esc(p.id)+'</small></div>'+row(chip(group?'群聊':'好友')+check('启用',path+'enabled',p.enabled)+btn('remove'+i,'移除','danger')))+select('会话人设',path+'persona',p.persona,personas())+row(check('允许语音回复',path+'voice',p.voice)+(group?check('接收所有新文字（关闭时仅 @）',path+'all',p.all):check('转写收到的语音',path+'asr',p.asr)))+(group?'<div class="fields">'+['daily','monthly'].map((k,j)=>field(j?'群月预算（元）':'群日预算（元）',path+k,p[k],'type="number" min="0" step="0.01" placeholder="使用全局设置"')).join('')+'</div>':''))
+ return card(between('<div><h2>'+esc(p.name)+'</h2><small>'+esc(p.id)+'</small></div>'+row(chip(group?'群聊':'好友')+check('启用',path+'enabled',p.enabled)+btn('remove'+i,'移除','danger')))+select('会话人设',path+'persona',p.persona,personas())+row(check('允许语音回复',path+'voice',p.voice)+(group?check('接收所有新文字（关闭时仅 @）',path+'all',p.all):'')+check(group?'允许引用转写群语音':'转写收到的语音',path+'asr',p.asr))+(group?'<div class="fields">'+['daily','monthly'].map((k,j)=>field(j?'群月预算（元）':'群日预算（元）',path+k,p[k],'type="number" min="0" step="0.01" placeholder="使用全局设置"')).join('')+'</div>':''))
  }).join(''):card('<div class="empty">还没有添加会话。当前不会读取或回复任何聊天。</div>'));
 }
 function picker(){return select('人设','selected',selected,personas())}
@@ -108,7 +110,7 @@ function voices(){
  row(btn('register','保存到音色库')+btn('bind','检查并绑定','primary')+(bound?btn('reset','恢复默认音色'):''))
  +'<h3>从录音复刻</h3><input id="file" type="file" accept=".wav"><label class="check"><input id="authorized" type="checkbox">我有权使用此声音并同意上传至百炼</label>'+btn('enroll','创建复刻音色')+'<small>上传不超过 10 MB 的 WAV。创建后加入音色库，检查并绑定后才改变当前人设。</small></div></details>');
 }
-function simulate(){return card(between('<h2>独立单轮模拟</h2>'+picker())+'<p>只向 DeepSeek 提交你输入的测试内容及人设上下文，语音回复由百炼合成。计入本机预算，不会发到微信。</p><textarea id="message" maxlength="1000" placeholder="试试：用语音告诉我，今天最开心的事是什么？"></textarea>'+row(btn('simulate','生成回复','primary')+btn('clear','清空'))+'<div id="player" class="stack"></div>')}
+function simulate(){return card(between('<h2>独立单轮模拟</h2>'+picker())+'<p>全部工具可用。联网、模型和语音调用可能产生费用。权限、记忆和提醒仅在本轮临时库生效，消息不会发到微信。</p><div class="fields"><label>场景<select id="simScope"><option value="dm">私聊</option><option value="group">群聊</option></select></label><label class="check"><input type="checkbox" id="simAdmin">模拟超级管理员</label></div><textarea id="message" maxlength="1000" placeholder="试试：用语音告诉我，今天最开心的事是什么？"></textarea>'+row(btn('simulate','生成回复','primary')+btn('clear','清空'))+'<div id="player" class="stack"></div>')}
 
 
 function costs(){
@@ -166,9 +168,28 @@ function activity(){
   (events.map(e=>line(new Date(e.start*1000).toLocaleTimeString(),e.steps.map(([label,t])=>
    esc(label)+(t>e.start?' +'+(t-e.start).toFixed(2)+'s':'')).join(' → '))).join('')||'<small>等待新消息</small>')):'')+'</div>'
 }
+let grants=[],adminMatches=[];
+const optionsHtml=items=>Object.entries(items).map(([k,n])=>'<option value="'+esc(k)+'">'+esc(n)+'</option>').join('');
+function permissions(){
+ const groups=cfg.peers.filter(p=>p.id.endsWith('@chatroom'));
+ return card('<h2>超级管理员</h2><div id="adminState"></div><div id="adminEdit" hidden><div class="row"><input id="adminSearch" placeholder="微信好友昵称或备注">'+btn('findAdmin','搜索联系人')+'</div><div id="adminMatches"></div></div><small>保存后下次启动生效。接收管理员私聊指令需要在会话管理中启用该好友。</small>')+
+ card('<h2>群成员权限</h2><small>群权限只在所选群生效。请暂停自动回复后再修改。</small>'+
+ (groups.length?'<label>管理群聊<select id="permGroup">'+optionsHtml(Object.fromEntries(groups.map(p=>[p.id,p.name])))+'</select></label>'+row(btn('refreshRoster','读取微信成员')+btn('refreshGrants','刷新权限'))+'<div id="grantList" class="stack"></div>':'<p>请先在会话管理中添加群聊。</p>'))
+}
+async function refreshPermissions(refresh=false){
+ const group=$('#permGroup')?.value||'',root=$('#adminState'),d=await api('permissions',{group,refresh});
+ if(tab!==7||root!==$('#adminState')||group!==($('#permGroup')?.value||''))return;
+ root.innerHTML=between('<strong>'+esc(d.admin||'未设置')+'</strong>',d.external?chip('系统环境变量管理'):d.admin?btn('clearAdmin','清除管理员','danger'):'');
+ $('#adminEdit').hidden=d.external||!idle();
+ if(!group)return;
+ grants=d.grants;
+ const members=Object.fromEntries(Object.entries(d.members).map(([k,n])=>[k,n+' · '+k]));
+ $('#grantList').innerHTML=(idle()&&Object.keys(members).length?'<div class="fields"><label>群成员<select id="permUser">'+optionsHtml(members)+'</select></label><label>权限<select id="permCap">'+optionsHtml(d.caps)+'</select></label></div>'+row(btn('grantMember','授予权限','primary')):'')+
+ (grants.map((g,i)=>between('<span>'+esc(members[g.user_id]||g.user_id)+' · '+esc(d.caps[g.capability]||g.capability)+'</span>',idle()?btn('revokeGrant'+i,'收回','danger'):'')).join('')||'<p>暂无授权</p>')
+}
 function settings(){
- return card('<h2>模型服务</h2>'+select('对话模型','model',cfg.model,{'deepseek-flash':'DeepSeek Flash','deepseek-v4-pro':'DeepSeek V4 Pro'})+
- '<div>'+line('语音识别','Qwen3 ASR Flash')+line('语音合成','CosyVoice V3 Flash')+'</div><small>密钥由本机 .env 提供，不会发送到浏览器。点击重新加载可读取本地配置。</small>'+
+ return card('<h2>模型服务</h2>'+select('对话模型','model',cfg.model,{'deepseek-flash':'DeepSeek Flash','deepseek-v4-pro':'DeepSeek V4 Pro',environment:'沿用原版 .env（含规划模型）'})+
+ check('启用语音收发（同时受环境配置和会话开关限制）','voiceEnabled',cfg.voiceEnabled!==false)+'<div>'+line('语音识别','Qwen3 ASR Flash')+line('语音合成','CosyVoice V3 Flash')+'</div><small>密钥由本机 .env 提供，不会发送到浏览器。点击重新加载可读取本地配置。</small>'+
  '<div class="fields">'+field('私聊主动语音概率（%）','dm',cfg.dm,'type="number" min="0" max="100"')+field('群聊主动语音概率（%）','group',cfg.group,'type="number" min="0" max="100"')+'</div>')+
  card('<h2>启动与外观</h2>'+check('登录 Windows 后启动本机控制台','autostart',cfg.autostart)+check('登录后同时启动白名单自动回复','autoReply',cfg.autoReply)+check('深色模式','dark',document.body.classList.contains('dark'))+row(btn('reload','重新加载')+btn('export','导出设置')+btn('import','导入设置')+'<input type="file" accept=".json" hidden id="importfile">')+'<small>导出仅包含人设音色、模型、语音概率和全局预算，不含好友、群聊、密钥和聊天内容。</small>');
 }
@@ -191,6 +212,27 @@ function showAudio(d,el){
  el.insertAdjacentHTML('beforeend','<small>'+esc(voiceLabel(d.voice))+(d.dropped?' · 指令未生效':'')+(d.cost!=null?' · 费用 '+money(d.cost):'')+'</small>');
 }
 async function act(id){
+ if(id==='refreshRoster'||id==='refreshGrants')return refreshPermissions(id==='refreshRoster');
+ if(id==='findAdmin'){
+  if(dirty)throw Error('请先保存设置');
+  const d=await api('search',{query:$('#adminSearch').value});
+  if(tab!==7)return;
+  adminMatches=Object.entries(d.items).filter(([k])=>!k.endsWith('@chatroom'));
+  $('#adminMatches').innerHTML=adminMatches.map(([k,n],i)=>between('<span>'+esc(n)+' · '+esc(k)+'</span>',btn('setAdmin'+i,'设为管理员'))).join('')||'<p>没有匹配的好友</p>';return
+ }
+ if(id.startsWith('setAdmin')||id==='clearAdmin'){
+  const uid=id==='clearAdmin'?'':adminMatches[Number(id.slice(8))][0];
+  if(await ask('确认修改超级管理员？',uid?'新管理员 '+uid+' 将拥有全部管理权限。':'清除管理员将停用管理员指令。')){
+   await api('admin',{id:uid});render();toast('管理员设置已保存')
+  }return
+ }
+ if(id==='grantMember'||id.startsWith('revokeGrant')){
+  if(dirty)throw Error('请先保存设置');
+  const group=$('#permGroup').value,grant=id==='grantMember',g=grant?{user_id:$('#permUser').value,capability:$('#permCap').value}:grants[Number(id.slice(11))];
+  if(await ask(grant?'确认授予群权限？':'确认收回群权限？',group+' · '+g.user_id+' · '+g.capability)){
+   await api('grant',{group,user:g.user_id,cap:g.capability,grant});await refreshPermissions(true)
+  }return
+ }
  if(id.startsWith('tab')){tab=Number(id.slice(3));logPeer='';logPages=[null];info.recent=[];info.more=false;render();return}
  if(id==='nextLog'||id==='prevLog'){
   if(id==='nextLog'){const last=info.recent.at(-1);logPages.push([last.created_at,last.seq])}else logPages.pop();
@@ -209,14 +251,14 @@ async function act(id){
  }
  if(id==='save'){
   if(!idle())throw Error('请先暂停自动回复');
-  if(cfg.autoReply&&!await ask('确认启用登录后自动回复？','登录后将自动读取并回复所选会话，使用 DeepSeek 与百炼服务。'))return;
+  if(cfg.autoReply&&!await ask('确认启用登录后自动回复？','登录后将自动读取并回复所选会话，使用所选模型与百炼服务。'))return;
   await api('save',{settings:cfg});await load();toast('设置已保存');return
  }
  if(id==='exit'){if(await ask('退出本机控制台？','将同时停止自动回复。')){await api('exit');location.reload()}return}
  if(['pause','stop','start','devices'].includes(id)){
   if(id==='start'){
    if(dirty)throw Error('请先保存设置');
-   if(!await ask('确认启动自动回复？','账号 '+cfg.account+'\n'+enabled().map(p=>p.name+' · '+(names[p.persona]||p.persona)).join('\n')+'\n新消息及相关上下文将由 DeepSeek 处理。已开启的语音转写和合成使用百炼，回复会实际发送至对应会话。'))return
+   if(!await ask('确认启动自动回复？','账号 '+cfg.account+'\n'+enabled().map(p=>p.name+' · '+(names[p.persona]||p.persona)).join('\n')+'\n新消息及相关上下文将由所选模型处理。已开启的语音转写和合成使用百炼，回复会实际发送至对应会话。'))return
   }
   info=await api(id);render();return
  }
@@ -243,7 +285,7 @@ async function act(id){
  if(dirty)throw Error('请先保存设置');
  if(id.startsWith('preview')||id==='simulate'){
   const el=$('#player');el.textContent='正在生成…';
-  try{const d=id==='simulate'?await api('simulate',{persona:selected,text:$('#message').value}):await api('preview',{persona:selected,emotion:['neutral','happy','sad','surprised'][Number(id.slice(7))]});showAudio(d,el)}catch(e){el.textContent=e.message}return
+  try{const d=id==='simulate'?await api('simulate',{persona:selected,text:$('#message').value,admin:$('#simAdmin').checked,group:$('#simScope').value==='group'}):await api('preview',{persona:selected,emotion:['neutral','happy','sad','surprised'][Number(id.slice(7))]});showAudio(d,el)}catch(e){el.textContent=e.message}return
  }
  if(id==='reset'||id==='bind'||id==='register'){
   const persona=selected,voice=$('#voiceid').value.trim(),name=$('#voiceName').value.trim();
@@ -269,6 +311,7 @@ document.addEventListener('input',e=>{
  if(e.target.id==='newName')drafts.name=e.target.value
 });
 document.addEventListener('change',async e=>{
+ if(e.target.id==='permGroup')return refreshPermissions().catch(e=>toast(e.message));
  if(e.target.id==='importfile'){
   try{const d=JSON.parse(await e.target.files[0].text());
    for(const k of ['model','daily','monthly','dm','group'])if(k in d)cfg[k]=d[k];
@@ -288,6 +331,11 @@ async function poll(){
   const prev=info,view=tab,cursor=logPages.at(-1),peer=logPeer,next=await api('state',{records:view===5,before:cursor,conversation:peer});
   if(prev!==info||view!==tab||cursor!==logPages.at(-1)||peer!==logPeer)return;
   info=next;
+  if(!dirty&&next.peers&&JSON.stringify(next.peers)!==JSON.stringify(cfg.peers)){
+   cfg.peers=next.peers;if([0,1,5,7].includes(tab)){render();return}
+  }
+  if(tab===7&&prev.state!==info.state){render();return}
+  if(tab===7&&info.state==='running'){await refreshPermissions();if(tab!==view)return}
   if(tab===0&&(prev.state!==info.state||prev.month!==info.month||JSON.stringify(prev.sent)!==JSON.stringify(info.sent)))render();
   else{
    header();

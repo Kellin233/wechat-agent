@@ -356,6 +356,7 @@ class SessionRuntime:
         self._outbound_cond = threading.Condition()
         self._outbound_version = 0
         self.progress = None
+        self.allowed_peers = None
         self.sender_account = ""
         self.sender_nickname = ""
         self._turn_slots = threading.BoundedSemaphore(3) if config.managed_console else nullcontext()
@@ -1126,14 +1127,17 @@ class SessionRuntime:
         cutoff = now - max(5.0, float(max_age_s))
         replays: list[InboundEvent] = []
         with self.db.transaction() as conn:
+            allowed = None if self.allowed_peers is None else json.dumps(list(self.allowed_peers))
             # Sweep ancient orphaned pending tasks so they do not pile up forever
             conn.execute(
                 """
                 UPDATE inbox_tasks
                 SET status = 'dropped', error = 'orphaned_before_restart', updated_at = ?
                 WHERE status = 'pending' AND created_at < ?
+                  AND (? IS NULL OR scope_id IN (SELECT scope_id FROM scopes WHERE conversation_id IN
+                       (SELECT value FROM json_each(?))))
                 """,
-                (now, cutoff),
+                (now, cutoff, allowed, allowed),
             )
             rows = conn.execute(
                 """
@@ -1142,10 +1146,11 @@ class SessionRuntime:
                 FROM inbox_tasks t
                 LEFT JOIN scopes s ON s.scope_id = t.scope_id
                 WHERE t.status = 'pending' AND t.created_at >= ?
+                AND (? IS NULL OR s.conversation_id IN (SELECT value FROM json_each(?)))
                 ORDER BY t.created_at ASC
                 LIMIT 10
                 """,
-                (cutoff,),
+                (cutoff, allowed, allowed),
             ).fetchall()
             for r in rows:
                 try:
@@ -3380,10 +3385,12 @@ class SessionRuntime:
     def _lease_one_outbound(self) -> dict[str, Any] | None:
         now = time.time()
         with self.db.transaction() as conn:
+            allowed = None if self.allowed_peers is None else json.dumps(list(self.allowed_peers))
             # The client may have submitted the recording before losing the ACK.
             expired = conn.execute(
                 "SELECT media_file FROM outbound_commands WHERE kind='voice' AND status='inflight' "
-                "AND lease_until > 0 AND lease_until < ?", (now,)
+                "AND lease_until > 0 AND lease_until < ? "
+                "AND (? IS NULL OR conversation_id IN (SELECT value FROM json_each(?)))", (now, allowed, allowed)
             ).fetchall()
             for voice_row in expired:
                 self.speech.cleanup(voice_row["media_file"])
@@ -3393,16 +3400,18 @@ class SessionRuntime:
                 UPDATE outbound_commands
                 SET status = CASE WHEN kind='voice' OR ? THEN 'failed' ELSE 'pending' END, lease_until = 0, updated_at = ?
                 WHERE status = 'inflight' AND lease_until > 0 AND lease_until < ?
+                AND (? IS NULL OR conversation_id IN (SELECT value FROM json_each(?)))
                 """,
-                (self.config.managed_console, now, now),
+                (self.config.managed_console, now, now, allowed, allowed),
             )
             row = conn.execute(
                 """
                 SELECT * FROM outbound_commands
                 WHERE status = 'pending'
+                AND (? IS NULL OR conversation_id IN (SELECT value FROM json_each(?)))
                 ORDER BY created_at ASC, rowid ASC
                 LIMIT 1
-                """
+                """, (allowed, allowed)
             ).fetchone()
             if row is None:
                 return None
@@ -3550,6 +3559,7 @@ class SessionRuntime:
             first_lookback_messages=self.config.diagnosis_first_lookback_messages,
             scan_max_messages=self.config.diagnosis_scan_max_messages,
             max_turns_per_scope=self.config.diagnosis_max_turns_per_scope,
+            allowed_peers=self.allowed_peers,
         )
 
     def _run_scheduled_diagnosis(self) -> None:
@@ -3567,7 +3577,8 @@ class SessionRuntime:
         between scopes so shutdown never waits for the whole backlog.
         """
         limit = max(1, int(self.config.consolidation_max_groups))
-        all_ids = sorted(self.enabled_group_ids())
+        all_ids = sorted(cid for cid in self.enabled_group_ids()
+                         if self.allowed_peers is None or cid in self.allowed_peers)
         if not all_ids:
             return
         start = self._consolidation_cursor % len(all_ids)

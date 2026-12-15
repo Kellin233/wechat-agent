@@ -25,7 +25,7 @@ def panel(tmp_path, monkeypatch):
     monkeypatch.setattr(ui, "DATA", tmp_path / "test-panel")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "dummy-deepseek")
     monkeypatch.setattr(ui.AgentConfig, "from_env", lambda path: ui.AgentConfig(
-        personas_dir=people, dashscope_api_key="dummy-dashscope"))
+        data_dir=tmp_path / "original", personas_dir=people, dashscope_api_key="dummy-dashscope"))
     monkeypatch.setattr(ui, "startup", Mock(side_effect=AssertionError("No registry access")))
     wx = Mock(wxid="wxid_self")
     wx.get_groups.return_value = [{"username": "123@chatroom", "name": "模拟群"}]
@@ -270,7 +270,7 @@ def test_same_port_cannot_replace_console_token(panel):
 
 
 def test_start_failure_releases_worker_before_exit(panel, monkeypatch):
-    panel.settings.update(account="wxid_self", peers=[{"enabled": True}])
+    panel.settings.update(account="wxid_self", peers=[{"enabled": True, "id": "wxid_test"}])
     process = Mock()
     process.poll.return_value = None
     monkeypatch.setattr(ui, "subprocess", Mock(Popen=Mock(return_value=process)))
@@ -286,7 +286,7 @@ def test_start_failure_releases_worker_before_exit(panel, monkeypatch):
 
 
 def test_start_timeout_closes_control_pipe(panel, monkeypatch):
-    panel.settings.update(account="wxid_self", peers=[{"enabled": True}])
+    panel.settings.update(account="wxid_self", peers=[{"enabled": True, "id": "wxid_test"}])
     process = Mock()
     process.poll.return_value = None
     monkeypatch.setattr(ui, "subprocess", Mock(Popen=Mock(return_value=process)))
@@ -298,7 +298,7 @@ def test_start_timeout_closes_control_pipe(panel, monkeypatch):
 
 
 def test_control_lifecycle(panel, monkeypatch):
-    panel.settings.update(account="wxid_self", peers=[{"enabled": True}])
+    panel.settings.update(account="wxid_self", peers=[{"enabled": True, "id": "wxid_test"}])
     process = Mock()
     process.poll.return_value = None
     monkeypatch.setattr(ui, "subprocess", Mock(Popen=Mock(return_value=process)))
@@ -374,6 +374,15 @@ def test_console_browser(panel, monkeypatch, tmp_path):
         page.locator('[data-act="add1"]').click()
         page.locator('[data-path="peers.0.enabled"]').check()
         save()
+        click("权限管理")
+        voice_test_local.existing_session().get_groups.return_value[0]["members"] = [
+            {"username": "wxid_guest", "room_nick": "测试群友"}]
+        click("读取微信成员")
+        click("授予权限")
+        click("确认")
+        click("收回")
+        click("确认")
+        visible("暂无授权")
         click("人设与音色")
         click("开心 ▷")
         page.locator("audio").wait_for()
@@ -450,8 +459,136 @@ def test_console_browser(panel, monkeypatch, tmp_path):
         page.locator("#notice").filter(has_text="检查微信录音").wait_for()
         visible("收发消息")
         page.set_viewport_size({"width": 390, "height": 844})
-        for i in range(7):
+        for i in range(8):
             page.locator(f'[data-act="tab{i}"]').click()
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), i
         browser.close()
         assert not errors
+
+
+def test_migration_backs_up_and_never_replays_or_grants(tmp_path):
+    from contextlib import closing
+    from wechat_agent.storage.console_migration import open_shared
+    src, dst = tmp_path / "console/agent.db", tmp_path / "agent.db"
+    for path, name in ((src, "klee"), (dst, "assistant")):
+        with closing(ui.Database(path)) as db, db.transaction() as c:
+            c.execute("INSERT INTO scopes(scope_id,scope_type,conversation_id,persona,enabled,updated_at) "
+                      "VALUES ('group:g','group','g',?,?,0)", (name, int(path == src)))
+            c.execute("INSERT INTO member_grants VALUES('group:g',?,'group_mod','admin',0)", (name,))
+            c.execute("INSERT INTO memory_items(scope_id,subject_id,category,content,created_at,updated_at) "
+                      "VALUES('group:g','one','pref',?,1,1)", (name,))
+            c.execute("INSERT INTO outbound_commands(command_id,conversation_id,status,created_at,updated_at) "
+                      "VALUES(?,'g','pending',0,0)", (name,))
+            c.execute("INSERT INTO turns VALUES(1,?,'group:g',1,'one','name','[]',1)", (name,))
+    for _ in range(2):
+        with closing(open_shared(dst, src, "")) as db, db.read() as c:
+            assert tuple(c.execute("SELECT persona,enabled FROM scopes").fetchone()) == ("klee", 0)
+            assert [r[0] for r in c.execute("SELECT user_id FROM member_grants")] == ["assistant"]
+            assert c.execute("SELECT count(*) FROM memory_items").fetchone()[0] == 2
+            assert c.execute("SELECT count(*) FROM turns").fetchone()[0] == 2
+            assert dict(c.execute("SELECT command_id,status FROM outbound_commands")) == {
+                "klee": "failed", "assistant": "pending"}
+    assert len(list((src.parent / "backups").glob("*/*.db"))) == 2
+
+
+def test_full_registry_and_models(panel):
+    from dataclasses import replace
+    from wechat_agent.tools.all import register_all_tools
+    from wechat_agent.core.tools import ToolRegistry
+    cfg = ui.configured(replace(panel.base, provider="openai_compat", openai_model="custom", planner_model="plan"),
+                        dict(panel.settings, model="environment", voiceEnabled=False))
+    assert cfg.openai_model == "custom" and cfg.planner_model == "plan"
+    rt = ui.runtime(cfg, panel.db)
+    try:
+        expected = ToolRegistry()
+        register_all_tools(expected, config=cfg)
+        assert {s.name for s in rt.registry.all_specs()} == {s.name for s in expected.all_specs()}
+        assert not rt.speech.enabled("dm:test", "input") and not rt.speech.enabled("dm:test", "output")
+        assert rt.planner_provider is not rt.provider
+    finally:
+        ui.close_providers(rt)
+
+
+def test_permissions_and_simulated_admin(panel, monkeypatch, tmp_path):
+    monkeypatch.setattr(ui, "ROOT", tmp_path)
+    monkeypatch.setattr(ui, "EXTERNAL_ADMIN", False)
+    path = tmp_path / ".env"
+    path.write_text("OTHER=one\nWECHAT_ADMIN_ID=old\n", "utf8")
+    panel.dispatch("search", {"query": "测试好友"})
+    panel.dispatch("admin", {"id": "wxid_test"})
+    assert path.read_text("utf8") == "OTHER=one\nWECHAT_ADMIN_ID=wxid_test\n"
+    assert panel.cfg.admin_user_id == "wxid_test"
+    monkeypatch.setattr(ui, "EXTERNAL_ADMIN", True)
+    with pytest.raises(ValueError):
+        panel.dispatch("admin", {"id": ""})
+    result = panel.simulate(dict(persona="klee", text="/关群", group=True, admin=True))
+    assert "关闭" in result["text"]
+    with panel.db.read() as c:
+        assert c.execute("SELECT count(*) FROM scopes").fetchone()[0] == 0
+
+
+def test_managed_commands_sync_and_reminders(panel):
+    from wechat_agent.core.scheduler import fire_due_reminders
+    from dataclasses import replace
+    from wechat_agent.types import InboundEvent
+    panel.settings["account"] = "wxid_self"
+    peers = {"wxid_admin": {}}
+    rt = ui.runtime(replace(panel.cfg, admin_user_id="wxid_admin"), panel.db)
+    rt.manage_group = ui.group_controller(voice_test_local.existing_session(), panel.db, panel.settings, peers)
+    rt.allowed_peers = peers
+    try:
+        def cmd(i, text):
+            return rt.handle_event(InboundEvent(str(i), "wxid_admin", False, "wxid_admin", "管理员", text))
+        assert "开启" in cmd(1, "/开群 模拟群").reply_text
+        assert "123@chatroom" in peers
+        assert panel.dispatch("state", {})["peers"][0]["enabled"]
+        assert "关闭" in cmd(2, "/关群 模拟群").reply_text
+        assert not panel.dispatch("state", {})["peers"][0]["enabled"]
+        with panel.db.transaction() as c:
+            c.execute("INSERT INTO reminders(scope_id,conversation_id,creator_id,content,trigger_at,created_at,updated_at) "
+                      "VALUES('group:123@chatroom','123@chatroom','user','test',1,1,1)")
+        assert not fire_due_reminders(panel.db, allowed_peers=peers)
+        cmd(3, "/开群 模拟群")
+        assert len(fire_due_reminders(panel.db, allowed_peers=peers)) == 1
+        assert not fire_due_reminders(panel.db, allowed_peers=peers)
+    finally:
+        ui.close_providers(rt)
+
+
+def test_other_peer_queues_are_untouched(panel):
+    from dataclasses import replace
+    rt = ui.runtime(replace(panel.cfg, managed_console=True), panel.db)
+    rt.allowed_peers = {"wxid_test": {}}
+    try:
+        with panel.db.transaction() as c:
+            for cid in ("wxid_outside", "wxid_test"):
+                c.execute("INSERT INTO outbound_commands(command_id,conversation_id,status,created_at,updated_at) "
+                          "VALUES(?,?,'pending',1,1)", (cid, cid))
+            c.execute("INSERT INTO outbound_commands(command_id,conversation_id,status,lease_until,created_at,updated_at) "
+                      "VALUES('expired','wxid_outside','inflight',1,1,1)")
+        assert rt.poll_next_outbound(0)["conversationId"] == "wxid_test"
+        assert rt.poll_next_outbound(0) is None
+        with panel.db.read() as c:
+            assert dict(c.execute("SELECT command_id,status FROM outbound_commands WHERE conversation_id='wxid_outside'")) == {
+                "wxid_outside": "pending", "expired": "inflight"}
+    finally:
+        ui.close_providers(rt)
+
+
+def test_migration_account_mismatch_rolls_back(tmp_path):
+    from contextlib import closing
+    from wechat_agent.storage.console_migration import open_shared
+    src, dst = tmp_path / "old.db", tmp_path / "new.db"
+    with closing(ui.Database(src)) as db, db.transaction() as c:
+        c.execute("INSERT INTO inbound_events(event_id,scope_id,received_at,account_id) VALUES('e','dm:a',1,'other')")
+    with pytest.raises(ValueError, match="不同微信账号"):
+        open_shared(dst, src, "self")
+    with closing(ui.Database(dst)) as db, db.read() as c:
+        assert c.execute("SELECT count(*) FROM inbound_events").fetchone()[0] == 0
+
+
+def test_voice_off_keeps_text(panel):
+    cfg = ui.configured(panel.base, dict(panel.settings, voiceEnabled=False))
+    panel.cfg = cfg
+    result = panel.simulate(dict(persona="klee", text="发条语音"))
+    assert result["items"] == [{"kind": "text", "text": "独立测试回复"}]

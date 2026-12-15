@@ -22,24 +22,26 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from wechat_agent.billing import BEIJING, Billing, BudgetExceeded, YUAN
 from wechat_agent.config import AgentConfig
-from wechat_agent.core.session import SessionRuntime
-from wechat_agent.core.tools import ToolRegistry
-from wechat_agent.core.voice import register_voice_tools, save
 from wechat_agent.core.voice_profile import binding_path, bind_voice, load_profile
 from wechat_agent.memory.context import parse_persona_frontmatter
-from wechat_agent.gateway.http_server import make_http_server
+from wechat_agent.gateway.http_server import build_runtime, make_http_server
 from wechat_agent.providers.dashscope_voice import DashScopeVoice, VoiceError
 from wechat_agent.providers.openai_compat import OpenAICompatProvider
 from wechat_agent.providers.tls import client_verify
 from wechat_agent.storage.db import Database
-from wechat_agent.tools.builtin import register_builtin_tools
-from wechat_agent.tools.games import register_game_tools
+from wechat_agent.storage.console_migration import open_shared
+from wechat_agent.tools.permissions import CAPABILITY_LABELS, FEATURE_ALIASES
+
+EXTERNAL_ADMIN = "WECHAT_ADMIN_ID" in os.environ
+CAPS = dict(CAPABILITY_LABELS)
+for alias, tool in FEATURE_ALIASES.items():
+    CAPS.setdefault("tool:" + tool, alias)
 from wechat_agent.types import InboundEvent
 
 DATA = ROOT / "data" / "console"
 STATIC = ROOT / "scripts" / "console"
 URL = "http://127.0.0.1:8790"
-MODELS = ("deepseek-flash", "deepseek-v4-pro")
+MODELS = ("deepseek-flash", "deepseek-v4-pro", "environment")
 VOICES = ("longhuhu_v3", "longanhuan", "longanyang")
 
 
@@ -74,11 +76,11 @@ def remember_voice(voice, name):
 
 
 def options():
+    if not EXTERNAL_ADMIN:
+        os.environ.pop("WECHAT_ADMIN_ID", None)
     base = AgentConfig.from_env(ROOT / ".env")
-    cfg = replace(base, data_dir=DATA, personas_dir=ROOT / base.personas_dir,
-                  skills_dir=ROOT / base.skills_dir, provider="openai_compat",
-                  openai_base_url="https://api.deepseek.com/v1", openai_model="deepseek-flash",
-                  openai_api_key=os.getenv("DEEPSEEK_API_KEY", ""), agent_token=secrets.token_urlsafe(32))
+    cfg = replace(base, data_dir=(ROOT / base.data_dir).resolve(), personas_dir=ROOT / base.personas_dir,
+                  skills_dir=ROOT / base.skills_dir, agent_token=secrets.token_urlsafe(32))
     profiles = {}
     for path in sorted(cfg.personas_dir.glob("*.md")):
         if re.fullmatch(r"[\w-]+", path.stem):
@@ -87,7 +89,7 @@ def options():
                                        if binding_path(cfg, path.stem).exists() else profile.voice,
                                        voice_rate=profile.rate, voice_role=profile.role)
     settings = dict(peers=[], profiles=profiles, daily=cfg.budget_daily, monthly=cfg.budget_monthly,
-                    model=cfg.openai_model, dm=15, group=5, account="", autostart=False, autoReply=False)
+                    model=MODELS[0], voiceEnabled=True, dm=15, group=5, account="", autostart=False, autoReply=False)
     path = DATA / "settings.json"
     if path.exists():
         stored = json.loads(path.read_text("utf8"))
@@ -124,7 +126,13 @@ def configured(base, settings):
                 or not re.fullmatch(r"[\w-]+", profile["voice_id"])
                 or not .5 <= float(profile["voice_rate"]) <= 2):
             raise ValueError("请检查音色与语速")
-    cfg = replace(base, openai_model=settings["model"], budget_daily=str(settings["daily"]),
+    if settings["model"] != "environment":
+        base = replace(base, provider="openai_compat", openai_base_url="https://api.deepseek.com/v1",
+                       openai_model=settings["model"], openai_api_key=os.getenv("DEEPSEEK_API_KEY", ""),
+                       planner_model="")
+    if settings.get("voiceEnabled", True) is not True:
+        base = replace(base, voice_input=False, voice_output=False)
+    cfg = replace(base, budget_daily=str(settings["daily"]),
                   budget_monthly=str(settings["monthly"]), group_budgets=json.dumps(groups),
                   voice_profiles=settings["profiles"], voice_chances=(settings["dm"], settings["group"]))
     Billing(None, cfg)
@@ -132,15 +140,19 @@ def configured(base, settings):
 
 
 def runtime(cfg, db):
-    available, reg = ToolRegistry(), ToolRegistry()
-    register_builtin_tools(available, personas_dir=cfg.personas_dir, default_persona=cfg.default_persona)
-    for name in ("help", "daily_fortune", "group_stats"):
-        reg.register(available.get(name))
-    register_game_tools(reg)
-    register_voice_tools(reg)
-    provider = OpenAICompatProvider(base_url=cfg.openai_base_url, api_key=cfg.openai_api_key,
-                                    model=cfg.openai_model)
-    return SessionRuntime(config=cfg, db=db, registry=reg, provider=provider)
+    return build_runtime(cfg, db)
+
+
+def close_providers(rt):
+    if rt.planner_provider is not rt.provider:
+        rt.planner_provider.close()
+    rt.provider.close()
+
+
+def model_ready(cfg):
+    if cfg.provider == "codex":
+        return cfg.codex_auth_path.is_file()
+    return bool(cfg.openai_api_key) or httpx.URL(cfg.openai_base_url).host in ("127.0.0.1", "localhost", "::1")
 
 
 def lookup(wx, query):
@@ -223,6 +235,56 @@ class Progress:
             self.save()
 
 
+def persist_peer(c, p):
+    cid = p["id"]
+    kind = "group" if cid.endswith("@chatroom") else "dm"
+    scope = kind + ":" + cid
+    c.execute("""INSERT INTO scopes(scope_id,scope_type,conversation_id,display_name,persona,enabled,updated_at)
+                 VALUES(?,?,?,?,?,?,?) ON CONFLICT(scope_id) DO UPDATE SET enabled=excluded.enabled,
+                 display_name=excluded.display_name,persona=excluded.persona,updated_at=excluded.updated_at""",
+              (scope, kind, cid, p["name"], p["persona"], int(p["enabled"]), time.time()))
+    for feature, key in (("output", "voice"), ("input", "asr")):
+        c.execute("INSERT OR REPLACE INTO kv_state VALUES(?,?,?)",
+                  (f"voice:{scope}:{feature}", json.dumps(p[key]), time.time()))
+
+
+def group_controller(wx, db, settings, peers):
+    lock = threading.Lock()
+
+    def change(query, enabled):
+        with lock:
+            if not query or wx.wxid != settings["account"]:
+                raise ValueError("请检查微信账号及群名")
+            groups = [(g["username"], g.get("name") or "") for g in wx.get_groups()]
+            matches = [(cid, name) for cid, name in groups if query == cid or query.lower() in name.lower()]
+            if len(matches) != 1:
+                raise ValueError("请指定唯一的群名或群ID")
+            cid, name = matches[0]
+            if not name or not cid.endswith("@chatroom") or sum(n == name for _, n in groups) != 1:
+                raise ValueError("无法安全定位群聊")
+            updated = [dict(p) for p in settings["peers"]]
+            peer = next((p for p in updated if p["id"] == cid), None)
+            with db.transaction() as c:
+                if peer is None:
+                    old = c.execute("SELECT persona FROM scopes WHERE conversation_id=?", (cid,)).fetchone()
+                    persona = old[0] if old and old[0] in settings["profiles"] else next(iter(settings["profiles"]))
+                    peer = dict(id=cid, persona=persona, all=False, voice=True, asr=False, daily="", monthly="")
+                    updated.append(peer)
+                peer.update(name=name, enabled=enabled)
+                c.execute("""INSERT INTO scopes(scope_id,scope_type,conversation_id,display_name,persona,enabled,updated_at)
+                             VALUES(?,'group',?,?,?,?,?) ON CONFLICT(scope_id) DO UPDATE SET
+                             enabled=excluded.enabled,display_name=excluded.display_name,updated_at=excluded.updated_at""",
+                          ("group:" + cid, cid, name, peer["persona"], int(enabled), time.time()))
+                write_file(DATA / "settings.json", json.dumps(dict(settings, peers=updated), ensure_ascii=False, indent=2))
+            settings["peers"] = updated
+            if enabled:
+                peers[cid] = dict(peer, account=wx.wxid)
+            else:
+                peers.pop(cid, None)
+            return cid, name
+    return change
+
+
 def worker():
     from scripts.voice_test_local import existing_session
     status = DATA / "status"
@@ -230,10 +292,10 @@ def worker():
 
     threading.Thread(target=watch_controller, args=(stop,), daemon=True).start()
     base, settings = options()
-    cfg = replace(configured(base, settings), managed_console=True)
+    cfg = replace(configured(base, settings), managed_console=True, link_merge_forward=False)
     progress = Progress()
     progress.save()
-    os.chdir(DATA)
+    os.chdir(ROOT)
     stage = "无法连接已登录的微信"
     try:
         wx = existing_session()
@@ -245,7 +307,7 @@ def worker():
         os.environ.update(WECHAT_VOICE_TEST_PEER=first, WECHAT_TARGET=first, WECHAT_TEST_START_SEQ="0",
                           WECHAT_TEST_GROUP=peers[first]["name"] if first.endswith("@chatroom") else "",
                           WECHAT_AGENT_TOKEN=cfg.agent_token, WECHAT_BRIDGE_URL="http://127.0.0.1:8787",
-                          AGENT_DATA_DIR=str(DATA), WECHAT_FORWARD_ENABLED="0", NO_PROXY="127.0.0.1,localhost")
+                          AGENT_DATA_DIR=str(cfg.data_dir), WECHAT_FORWARD_ENABLED="0", NO_PROXY="127.0.0.1,localhost")
         stage = "微信适配器或本地端口已被占用"
         from adapters.windows_wechat import adapter
         with closing(Database(cfg.db_path)) as db:
@@ -253,36 +315,35 @@ def worker():
             rt.progress = progress.update
             rt.sender_account = wx.wxid
             rt.sender_nickname = wx.get_self_info().get("nick_name") or ""
-            with db.transaction() as conn:
-                conn.execute("UPDATE scopes SET enabled=0")
-                old = conn.execute("SELECT media_file FROM outbound_commands WHERE kind='voice' "
-                                   "AND status IN ('pending','inflight')").fetchall()
-                conn.execute("UPDATE outbound_commands SET status='failed',last_error='stale' "
-                             "WHERE status IN ('pending','inflight')")
-                for cid, p in peers.items():
-                    scope, _, _ = rt.get_or_create_scope(conversation_id=cid, is_group=cid.endswith("@chatroom"),
-                                                        display_name=p["name"])
-                    conn.execute("UPDATE scopes SET enabled=1,persona=? WHERE scope_id=?", (p["persona"], scope.scope_id))
-                    for feature, key in (("output", "voice"), ("input", "asr")):
-                        save(db, f"voice:{scope.scope_id}:{feature}", p[key])
-            for row in old:
-                rt.speech.cleanup(row[0])
-            server = make_http_server(rt, host="127.0.0.1", port=8787, allowed_peers=frozenset(peers))
+            with db.transaction() as c:
+                for peer in settings["peers"]:
+                    persist_peer(c, peer)
+            rt.allowed_peers = peers
+            rt.scheduler.allowed_peers = peers
+            rt.manage_group = group_controller(wx, db, settings, peers)
+
+            def ready():
+                rt.scheduler.start()
+                rt.replay_orphaned_tasks_async(max_age_s=60)
+                write_file(status, "running")
+
+            server = make_http_server(rt, host="127.0.0.1", port=8787, allowed_peers=peers)
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
                 stage = "监听异常退出，请检查微信状态"
                 if not stop.is_set():
                     try:
-                        adapter.main(db=wx, stop=stop, managed=peers, report=progress.report,
-                                     ready=lambda: write_file(status, "running"))
+                        adapter.main(db=wx, stop=stop, managed=peers, report=progress.report, heartbeat=rt.sync_heartbeat,
+                                     ready=ready)
                     except TimeoutError:
                         stage = "微信桌面控制未就绪，请打开并解锁微信主窗口后再启动"
                         raise
             finally:
+                rt.scheduler.stop()
                 server.shutdown()
                 server.server_close()
                 rt.wait_for_inflight(timeout_s=45)
-                rt.provider.close()
+                close_providers(rt)
     except BaseException:
         write_file(status, stage)
         raise
@@ -311,10 +372,37 @@ class Panel:
         self.error = ""
         self.base, self.settings = options()
         self.cfg = configured(self.base, self.settings)
-        self.db = Database(self.cfg.db_path)
+        self.db = open_shared(self.cfg.db_path, DATA / "agent.db", self.settings["account"])
+        self.sync_peers()
         self.cable = "未检测"
         self.choices = {}
         self.account = self.settings["account"]
+
+    def check_account(self, account):
+        if not account:
+            return
+        with self.db.read() as c:
+            if c.execute("SELECT 1 FROM inbound_events WHERE account_id<>'' AND account_id<>? LIMIT 1",
+                         (account,)).fetchone():
+                raise ValueError("数据属于其他微信账号，请单独设置 AGENT_DATA_DIR")
+
+    def sync_peers(self):
+        path = DATA / "settings.json"
+        if path.exists():
+            self.settings["peers"] = json.loads(path.read_text("utf8"))["peers"]
+        with self.db.read() as c:
+            for p in self.settings["peers"]:
+                row = c.execute("SELECT scope_id,enabled,persona FROM scopes WHERE conversation_id=?", (p["id"],)).fetchone()
+                if not row:
+                    continue
+                p["enabled"] = bool(row["enabled"])
+                if row["persona"] in self.settings["profiles"]:
+                    p["persona"] = row["persona"]
+                for key, feature in (("voice", "output"), ("asr", "input")):
+                    flag = c.execute("SELECT value FROM kv_state WHERE key=?",
+                                     (f"voice:{row['scope_id']}:{feature}",)).fetchone()
+                    if flag:
+                        p[key] = bool(json.loads(flag[0]))
 
     def refresh(self):
         if self.process is not None:
@@ -336,12 +424,15 @@ class Panel:
     def control(self, action):
         self.refresh()
         if action == "start":
+            self.sync_peers()
             if self.process:
                 raise ValueError("服务正在运行或退出")
-            if not self.cfg.openai_api_key:
-                raise ValueError("请先在 .env 配置 DEEPSEEK_API_KEY")
+            if not model_ready(self.cfg):
+                raise ValueError("请先配置当前模型的凭据")
             if not self.settings["account"] or not any(p["enabled"] for p in self.settings["peers"]):
                 raise ValueError("请先在会话页面添加并启用会话")
+            self.check_account(self.settings["account"])
+            write_file(DATA / "settings.json", json.dumps(self.settings, ensure_ascii=False, indent=2))
             (DATA / "status").unlink(missing_ok=True)
             self.process = subprocess.Popen(
                 [sys.executable, "-X", "utf8", str(Path(__file__).resolve()), "--worker"],
@@ -361,7 +452,12 @@ class Panel:
             raise ValueError("先开启管理服务自启动")
         if settings["autostart"] != self.settings["autostart"]:
             startup(settings["autostart"])
-        write_file(DATA / "settings.json", json.dumps(settings, ensure_ascii=False, indent=2))
+        with self.db.transaction() as c:
+            removed = {p["id"] for p in self.settings["peers"]} - {p["id"] for p in settings["peers"]}
+            c.executemany("UPDATE scopes SET enabled=0 WHERE conversation_id=?", [(cid,) for cid in removed])
+            for p in settings["peers"]:
+                persist_peer(c, p)
+            write_file(DATA / "settings.json", json.dumps(settings, ensure_ascii=False, indent=2))
         self.settings, self.cfg = settings, cfg
 
     def message_log(self, conn, before=None, conversation=""):
@@ -456,10 +552,10 @@ class Panel:
             item["reason"] = reasons.get(code, "微信语音操作失败" if code.startswith("managed_voice_") else "")
             if item["status"] == "inflight" and time.time() - item["created_at"] > 30:
                 item["reason"] = "等待微信确认超过 30 秒"
-        return dict(state=self.state, error=self.error, activity=activity, cable=self.cable, recent=recent[:20],
+        return dict(state=self.state, peers=self.settings["peers"], error=self.error, activity=activity, cable=self.cable, recent=recent[:20],
                     more=len(recent)>20, sent=sent, daily=daily, counts=counts, breakdown=breakdown,
                     calls=sum(v for d,v in counts.items() if d.startswith(day[:7])), day=day,
-                    month=sum(breakdown.values()), llm=bool(self.cfg.openai_api_key),
+                    month=sum(breakdown.values()), llm=model_ready(self.cfg),
                     tts=bool(self.cfg.dashscope_api_key))
 
     def audio(self, args):
@@ -487,11 +583,12 @@ class Panel:
         text = args["text"].strip()
         if not text or len(text) > 1000 or persona not in self.settings["profiles"]:
             raise ValueError("请输入 1 至 1000 字")
-        if not self.cfg.openai_api_key:
-            raise ValueError("请先配置 DeepSeek")
+        if not model_ready(self.cfg):
+            raise ValueError("请先配置当前模型的凭据")
         from tempfile import TemporaryDirectory
         with TemporaryDirectory(dir=DATA) as tmp:
-            cfg = replace(self.cfg, data_dir=Path(tmp), default_persona=persona, admin_user_id="",
+            cfg = replace(self.cfg, data_dir=Path(tmp), default_persona=persona,
+                          admin_user_id="simulation" if args.get("admin") is True else "",
                           voice_chances=None, burst_quiet_s=0)
             with closing(Database(cfg.db_path)) as db:
                 rt = runtime(cfg, db)
@@ -500,7 +597,11 @@ class Panel:
                 rt.billing.default = persona
                 eid = uuid.uuid4().hex
                 try:
-                    result = rt.handle_event(InboundEvent(eid, "simulation", False, "simulation", "体验者", text))
+                    group = args.get("group") is True
+                    cid = "simulation@chatroom" if group else "simulation"
+                    if group:
+                        rt.set_group_enabled(cid, True, display_name="模拟群")
+                    result = rt.handle_event(InboundEvent(eid, cid, group, "simulation", "体验者", text, mentioned=group))
                     packets = [rt.poll_next_outbound(0) for _ in result.outbound_ids]
                     wav = ""
                     for packet in packets:
@@ -513,7 +614,49 @@ class Panel:
                                 items=[dict(kind=p["kind"], text=p["text"]) for p in packets if p],
                                 voice=load_profile(cfg, persona).voice if wav else "")
                 finally:
-                    rt.provider.close()
+                    close_providers(rt)
+
+    def permissions(self, args):
+        group = args.get("group", "")
+        if group and not any(p["id"] == group and group.endswith("@chatroom") for p in self.settings["peers"]):
+            raise ValueError("请先选择已添加的群聊")
+        members, grants = {}, []
+        if group:
+            scope = "group:" + group
+            with self.db.read() as c:
+                members = dict(c.execute("SELECT user_id, display_name FROM known_members WHERE scope_id=?", (scope,)))
+                grants = [dict(row) for row in c.execute(
+                    "SELECT user_id,capability FROM member_grants WHERE scope_id=?", (scope,))]
+            if args.get("refresh"):
+                members = self.roster(group)
+        return dict(admin=self.cfg.admin_user_id, external=EXTERNAL_ADMIN, members=members, grants=grants, caps=CAPS)
+
+    def roster(self, group):
+        from scripts.voice_test_local import existing_session
+        wx = existing_session()
+        if wx.wxid != self.settings["account"]:
+            raise ValueError("微信账号已变化")
+        for g in wx.get_groups():
+            if g["username"] == group:
+                return {m["username"]: m.get("remark") or m.get("room_nick") or m.get("nick_name") or m["username"]
+                        for m in g.get("members") or [] if m.get("username") and m["username"] != wx.wxid}
+        raise ValueError("未找到该群")
+
+    def change_grant(self, args):
+        self.permissions(args)
+        group, user, cap = args["group"], args["user"], args["cap"]
+        if not group or not user or type(args["grant"]) is not bool:
+            raise ValueError("请选择群成员和权限")
+        if args["grant"] and (cap not in CAPS or user not in self.roster(group)):
+            raise ValueError("成员或权限无效")
+        key = ("group:" + group, user, cap)
+        with self.db.transaction() as c:
+            if args["grant"]:
+                c.execute("INSERT OR IGNORE INTO member_grants VALUES(?,?,?,?,?)",
+                          (*key, "local_console", time.time()))
+            else:
+                c.execute("DELETE FROM member_grants WHERE scope_id=? AND user_id=? AND capability=?", key)
+        return self.permissions(dict(group=group))
 
     def dispatch(self, action, args):
         if action == "preview":
@@ -522,6 +665,10 @@ class Panel:
             return self.simulate(args)
         with self.lock:
             self.refresh()
+            if action in ("state", "load"):
+                self.sync_peers()
+            if action == "permissions":
+                return self.permissions(args)
             if action == "state":
                 return self.summary(args.get("records") is True, args.get("before"), args.get("conversation", ""))
             if action == "load":
@@ -554,6 +701,25 @@ class Panel:
                 return self.summary()
             if self.process:
                 raise ValueError("请先暂停自动回复，再修改配置")
+            if action == "grant":
+                return self.change_grant(args)
+            if action == "admin":
+                if EXTERNAL_ADMIN:
+                    raise ValueError("请先修改系统环境变量 WECHAT_ADMIN_ID")
+                uid = args["id"]
+                if uid:
+                    from scripts.voice_test_local import existing_session
+                    wx = existing_session()
+                    if (not re.fullmatch(r"wxid_[\w-]+", uid) or uid not in self.choices
+                            or wx.wxid != self.account or uid not in lookup(wx, self.choices[uid])):
+                        raise ValueError("请重新选择管理员联系人")
+                path = ROOT / ".env"
+                raw = path.read_text("utf8") if path.exists() else ""
+                raw = re.sub(r"(?m)^[ \t]*WECHAT_ADMIN_ID[ \t]*=.*(?:\n|$)", "", raw)
+                write_file(path, raw.rstrip("\n") + "\nWECHAT_ADMIN_ID=" + uid + "\n")
+                self.base = replace(self.base, admin_user_id=uid)
+                self.cfg = configured(self.base, self.settings)
+                return self.permissions({})
             if action == "persona":
                 key = args.get("persona", "")
                 prompt = args["prompt"].strip()
@@ -580,8 +746,12 @@ class Panel:
                     self.cfg = configured(self.base, self.settings)
                 return {"persona": key}
             if action == "reload":
-                self.base, self.settings = options()
-                self.cfg = configured(self.base, self.settings)
+                base, settings = options()
+                if base.db_path != self.db.db_path:
+                    raise ValueError("数据目录已变化，请重启控制台")
+                self.base, self.settings = base, settings
+                self.cfg = configured(base, settings)
+                self.sync_peers()
                 return {}
             if action == "search":
                 from scripts.voice_test_local import existing_session
@@ -591,6 +761,7 @@ class Panel:
                 wx = existing_session()
                 if self.settings["peers"] and self.settings["account"] != wx.wxid:
                     raise ValueError("当前账号与已保存的会话不一致")
+                self.check_account(wx.wxid)
                 if wx.wxid != self.account:
                     self.choices.clear()
                 matches = lookup(wx, query)
@@ -604,6 +775,7 @@ class Panel:
                     if known.get(p["id"]) != p["name"] and self.choices.get(p["id"]) != p["name"]:
                         raise ValueError("请重新搜索并选择会话")
                 settings["account"] = (self.settings["account"] or self.account) if settings["peers"] else ""
+                self.check_account(settings["account"])
                 self.persist(settings)
                 self.choices.clear()
                 return {}
@@ -702,8 +874,21 @@ def main():
     if "--worker" in sys.argv:
         worker()
         return
-    panel = Panel()
     token_file = DATA / "access"
+    if token_file.exists():
+        # Avoid migrating a live legacy instance when launching a second copy.
+        with httpx.Client(trust_env=False, timeout=2) as client:
+            try:
+                response = client.get(URL)
+            except httpx.ConnectError:
+                pass
+            else:
+                if response.content != (STATIC / "index.html").read_bytes():
+                    raise RuntimeError("控制台端口已被占用")
+                if "--login" not in sys.argv and "--no-open" not in sys.argv:
+                    webbrowser.open(URL + "/#" + token_file.read_text("utf8"))
+                return
+    panel = Panel()
     key = secrets.token_urlsafe(32)
     try:
         server = make_server(panel, key)

@@ -349,6 +349,16 @@ def register_builtin_tools(
 
     def _toggle_group(ctx: ToolContext, enable: bool) -> ToolResult:
         query = ctx.raw_args.strip()
+        manage = getattr(ctx.runtime, "manage_group", None)
+        if manage is not None:
+            if not query and ctx.scope.scope_type == "group":
+                query = ctx.scope.conversation_id
+            try:
+                cid, name = manage(query, enable)
+            except ValueError as exc:
+                return ToolResult(ok=False, display_text=str(exc), error="group_not_unique")
+            action = "开启" if enable else "关闭"
+            return ToolResult(ok=True, display_text=f"已{action}群聊：{name} ({cid})")
         with ctx.db.transaction() as conn:
             if not query and ctx.scope.scope_type == "group":
                 target_id = ctx.scope.conversation_id
