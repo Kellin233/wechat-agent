@@ -152,7 +152,10 @@ ${SUMMARY}"
 fi
 
 # Gate 2: Full pytest suite in staging (before touching live directory)
-if ! PYTHONPATH="${STAGING_DIR}" "${VENV_PYTEST}" -q "${STAGING_DIR}/tests" >/tmp/wechat-deploy-pytest.log 2>&1; then
+# Relative resources (e.g. ./personas) must come from the candidate, not live.
+if ! (
+  cd "${STAGING_DIR}" && PYTHONPATH="$PWD" "${VENV_PYTEST}" -q tests
+) >/tmp/wechat-deploy-pytest.log 2>&1; then
   echo "${NEW_SHA}" > "${FAILED_SHA_FILE}"
   TEST_TAIL="$(tail -n 6 /tmp/wechat-deploy-pytest.log)"
   notify_admin "⚠️ 自动部署已拦截 (${SHORT_NEW})：staging 测试未通过，线上未受影响。

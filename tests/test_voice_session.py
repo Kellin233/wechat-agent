@@ -3,6 +3,7 @@ import io
 import json
 import wave
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -27,7 +28,8 @@ def wav(seconds=1):
 
 @pytest.fixture
 def rt(tmp_path, monkeypatch):
-    cfg = AgentConfig(data_dir=tmp_path, agent_token="fake-voice-token", dashscope_api_key="dummy", admin_user_id="admin",
+    cfg = AgentConfig(data_dir=tmp_path, personas_dir=Path(__file__).resolve().parents[1] / "personas",
+                      agent_token="fake-voice-token", dashscope_api_key="dummy", admin_user_id="admin",
                       group_cooldown_s=0, burst_quiet_s=0)
     db = Database(cfg.db_path)
     reg = ToolRegistry()
