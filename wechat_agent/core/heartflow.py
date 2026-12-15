@@ -165,6 +165,8 @@ class GroupSignals:
     is_stale: bool = False
     has_auto_url: bool = False
     is_blind_placeholder: bool = False
+    # True when the non-explicit message explicitly @s other member(s) but not the bot.
+    mentions_other_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -622,6 +624,10 @@ class HeartflowEngine:
             return HeartflowDecision(
                 "ambient", None, facts, False, "group_ambient_recorded"
             )
+        if signals.mentions_other_only and signals.in_dialog:
+            return HeartflowDecision(
+                "drop", None, facts, False, "group_other_member_mention_skipped"
+            )
         if repeater_fired and self._cooldown_ok(state, now):
             return self._planner("group_repeater", facts, "legacy_repeater")
         if signals.has_auto_url:
@@ -671,6 +677,12 @@ class HeartflowEngine:
                 state.dialog_mark_mono = None
                 state.dialog_marks_by_sender.clear()
             facts = replace(facts, dialog_momentum=0.0)
+        if signals.mentions_other_only and (
+            signals.in_dialog or facts.dialog_momentum >= 0.35
+        ):
+            return HeartflowDecision(
+                "drop", None, facts, False, "group_other_member_mention_skipped"
+            )
         if (
             signals.chime_enabled
             and facts.repeater_senders >= 2

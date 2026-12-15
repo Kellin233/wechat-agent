@@ -741,3 +741,56 @@ def test_recover_orphaned_pending_tasks_and_inflight_drain(tmp_path: Path) -> No
     assert out.reply_text == "收到，重启补回！"
     assert runtime.wait_for_inflight(timeout_s=2.0) is True
     runtime.db.close()
+
+
+def test_only_other_member_mention_signal_skips_followup_window_in_legacy_and_soft() -> None:
+    for mode in ("legacy", "soft"):
+        engine, clock = _engine(
+            mode,
+            in_dialog_window_s=60.0,
+            dialog_half_life_s=60.0,
+        )
+        scope = f"group:synth-group-27-{mode}"
+        engine.mark_reply(scope, proactive=False, sender_id="u_synth_a")
+        clock.advance(5.0)
+
+        # Only @ another member during the follow-up window -> deterministic drop, no planner.
+        dropped = engine.observe(
+            scope,
+            _arrival(
+                "@合成成员乙 你晚上有空吗",
+                sender="u_synth_a",
+                clock=clock,
+            ),
+            GroupSignals(in_dialog=True, mentions_other_only=True),
+        )
+        assert dropped.session_action == "drop"
+        assert dropped.trigger is None
+        assert dropped.reason == "group_other_member_mention_skipped"
+
+        # Ordinary follow-up (no other-member-only mention) keeps active_dialog -> planner.
+        normal = engine.observe(
+            scope,
+            _arrival("那明天下午呢", sender="u_synth_a", clock=clock),
+            GroupSignals(in_dialog=True),
+        )
+        assert normal.session_action == "planner"
+        assert normal.trigger == "active_dialog"
+
+
+def test_only_other_member_mention_gate_is_limited_to_followup_window() -> None:
+    for mode in ("legacy", "soft"):
+        engine, clock = _engine(
+            mode,
+            in_dialog_window_s=60.0,
+            dialog_half_life_s=60.0,
+        )
+        scope = f"group:synth-group-27-scope-{mode}"
+        # No prior bot reply -> outside the follow-up window. Free-reply semantics must stay intact.
+        decision = engine.observe(
+            scope,
+            _arrival("@合成成员乙 今晚有空吗", sender="u_synth_a", clock=clock),
+            GroupSignals(free_reply=True, mentions_other_only=True),
+        )
+        assert decision.session_action == "planner"
+        assert decision.trigger == "free_reply"

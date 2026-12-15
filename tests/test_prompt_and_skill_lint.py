@@ -196,3 +196,33 @@ def test_canonical_tool_migration_and_allow_tools_false_hard_block(tmp_path: Pat
     with db2.read() as conn:
         assert conn.execute("SELECT COUNT(*) FROM memory_items").fetchone()[0] == 0
     db2.close()
+
+
+def test_system_prompt_forbids_guessing_other_member_mention_attribution(tmp_path: Path) -> None:
+    db = Database(tmp_path / "mention_attribution_prompt.db")
+    scope = Scope("group", "group:synth-group-27", "synth-group-27", display_name="合成测试群")
+    actor = Actor("user", "u_synth_27", "合成用户")
+    cb = ContextBuilder(REPO_ROOT / "personas", skills_dir=REPO_ROOT / "skills")
+    built = cb.build_context(
+        scope=scope,
+        actor=actor,
+        event=InboundEvent(
+            "e27",
+            "synth-group-27",
+            True,
+            "u_synth_27",
+            "合成用户",
+            "@合成成员乙 你晚上有空吗",
+            False,
+            mentioned_user_ids=("u_synth_b",),
+        ),
+        persona_name="klee",
+        memory=ScopedMemory(db, scope),
+        history=ScopedHistory(db, scope),
+    )
+    instructions = built.system_instructions
+    assert "旁听消息" in instructions and "@" in instructions
+    assert "臆测" in instructions and "归因" in instructions
+    assert "未确认的成员昵称" in instructions and "事实陈述" in instructions
+    assert len(instructions) <= 1500
+    db.close()

@@ -103,7 +103,14 @@ def _make_runtime(
     return rt
 
 
-def _event(event_id: str, text: str, *, mentioned: bool, sender: str = "u1") -> InboundEvent:
+def _event(
+    event_id: str,
+    text: str,
+    *,
+    mentioned: bool,
+    sender: str = "u1",
+    mentioned_user_ids: Sequence[str] = (),
+) -> InboundEvent:
     return InboundEvent(
         event_id=event_id,
         conversation_id=GROUP_ID,
@@ -112,6 +119,7 @@ def _event(event_id: str, text: str, *, mentioned: bool, sender: str = "u1") -> 
         sender_name="合成测试用户 A",
         text=text,
         mentioned=mentioned,
+        mentioned_user_ids=tuple(mentioned_user_ids),
         timestamp=time.time(),
     )
 
@@ -303,3 +311,86 @@ def test_empty_mention_window_default_is_configurable(tmp_path: Path) -> None:
         data_dir=tmp_path, personas_dir=tmp_path, empty_mention_quiet_s=0.3
     )
     assert overridden.empty_mention_quiet_s == 0.3
+
+
+def test_only_other_member_mention_in_followup_window_is_deterministically_skipped(
+    tmp_path: Path,
+) -> None:
+    main = MainProvider(reply="合成回复")
+    planner = PlannerProvider(action="reply")
+    rt = _make_runtime(tmp_path, main=main, planner=planner)
+
+    # 1. Establish the bot <-> synthetic user A follow-up window via an explicit @bot turn.
+    seed = rt.handle_event(
+        _event("mf-seed-1", f"@{BOT_NICK} 帮我看看今晚安排", mentioned=True)
+    )
+    assert seed.reason == "agent_replied"
+    main_calls_before = len(main.calls)
+    planner_calls_before = len(planner.calls)
+    outbound_before = _outbound_count(rt.db)
+
+    # 2. Same sender now explicitly @s synthetic member B only (not @bot, no quote, no command).
+    skipped = rt.handle_event(
+        _event(
+            "mf-other-1",
+            "@合成成员乙 你帮我看看今晚安排",
+            mentioned=False,
+            mentioned_user_ids=("u_synth_b",),
+        )
+    )
+    assert skipped.ambient_only is True
+    assert skipped.reply_text == ""
+    assert skipped.reason == "group_other_member_mention_skipped"
+    assert len(main.calls) == main_calls_before
+    assert len(planner.calls) == planner_calls_before
+    assert _outbound_count(rt.db) == outbound_before
+    rt.db.close()
+
+
+def test_other_member_mention_gate_preserves_explicit_bot_quote_and_normal_followup(
+    tmp_path: Path,
+) -> None:
+    main = MainProvider(reply="合成回复")
+    planner = PlannerProvider(action="reply")
+    rt = _make_runtime(tmp_path, main=main, planner=planner)
+
+    seed = rt.handle_event(
+        _event("mf-ctrl-seed", f"@{BOT_NICK} 帮我看下这个", mentioned=True)
+    )
+    assert seed.reason == "agent_replied"
+
+    # 1. Simultaneously @bot and another synthetic member -> explicit bot path preserved.
+    both = rt.handle_event(
+        _event(
+            "mf-ctrl-both",
+            f"@{BOT_NICK} @合成成员乙 一起帮我看看",
+            mentioned=True,
+            mentioned_user_ids=("u_synth_b",),
+        )
+    )
+    assert both.reason == "agent_replied"
+    assert both.outbound_ids
+    assert len(planner.calls) == 0
+    main_after_both = len(main.calls)
+
+    # 2. Quoting the bot while @ing another synthetic member -> quote-bot path preserved.
+    quoted = rt.handle_event(
+        _event(
+            "mf-ctrl-quote",
+            f"[引用 {BOT_NICK}：上一条回复] @合成成员乙 你也看下",
+            mentioned=False,
+            mentioned_user_ids=("u_synth_b",),
+        )
+    )
+    assert quoted.reason == "agent_replied"
+    assert quoted.outbound_ids
+    assert len(planner.calls) == 0
+    assert len(main.calls) == main_after_both + 1
+
+    # 3. Ordinary un-mentioned follow-up from the same user still follows the original planner path.
+    normal = rt.handle_event(_event("mf-ctrl-normal", "那明天下午呢", mentioned=False))
+    assert normal.reason == "agent_replied"
+    assert len(planner.calls) == 1
+    assert len(main.calls) == main_after_both + 2
+    assert _outbound_count(rt.db) == 4
+    rt.db.close()

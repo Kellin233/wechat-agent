@@ -1835,6 +1835,17 @@ class SessionRuntime:
                             self._active_dialog_until.pop(dialog_key, None)
                         in_dialog = False
 
+                other_mentioned_ids = tuple(
+                    uid
+                    for uid in event.mentioned_user_ids
+                    if uid and (not event.account_id or uid != event.account_id)
+                )
+                mentions_other_only = bool(
+                    other_mentioned_ids
+                    and not effective_mentioned
+                    and not refer_is_bot
+                    and matched is None
+                )
                 decision = self.heartflow.observe(
                     scope.scope_id,
                     self._heartflow_arrival(
@@ -1863,6 +1874,7 @@ class SessionRuntime:
                             not event.media
                             and _BLIND_MEDIA_PLACEHOLDER_RE.match(clean_text)
                         ),
+                        mentions_other_only=mentions_other_only,
                     ),
                 )
                 planner_trigger = decision.trigger
