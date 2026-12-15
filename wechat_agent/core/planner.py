@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Literal, Sequence
 
-from wechat_agent.providers.base import LLMProvider
+from wechat_agent.providers.base import CONNECTION_ERRORS, LLMProvider
 
 PlannerTrigger = Literal[
     "alias_hit",
@@ -33,6 +33,7 @@ class PlannerDecision:
     mood: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
+    connection_failed: bool = False
 
 
 PLANNER_SYSTEM_INSTRUCTIONS = """\
@@ -219,7 +220,10 @@ class ReplyPlanner:
                 session_key=f"planner:{scope_id}",
             )
         except Exception as exc:
-            return PlannerDecision(action="skip", reason=f"planner_error:{type(exc).__name__}")
+            return PlannerDecision(
+                action="skip", reason=f"planner_error:{type(exc).__name__}",
+                connection_failed=isinstance(exc, CONNECTION_ERRORS),
+            )
 
         decision = parse_planner_decision(resp.content)
         return PlannerDecision(

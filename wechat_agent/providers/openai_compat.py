@@ -10,6 +10,7 @@ from typing import Any, Sequence
 
 import httpx
 
+from wechat_agent.providers.base import retry_connection
 from wechat_agent.types import LLMResponse, ToolCall
 
 
@@ -26,6 +27,7 @@ class OpenAICompatProvider:
         self._model = model
         self._client = httpx.Client()
 
+    @retry_connection
     def chat(
         self,
         *,

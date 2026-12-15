@@ -73,7 +73,7 @@ from wechat_agent.memory.context import (
 )
 from wechat_agent.memory.hot_context import build_hot_memory_section
 from wechat_agent.memory.service import ScopedHistory, ScopedMemory
-from wechat_agent.providers.base import LLMProvider
+from wechat_agent.providers.base import CONNECTION_ERRORS, LLMProvider
 from wechat_agent.rsi.diagnosis import EvolutionDraftStore, run_diagnosis_batch
 from wechat_agent.rsi.lessons import (
     LessonStore,
@@ -349,6 +349,9 @@ class SessionRuntime:
         self._inflight_count: int = 0
 
         # Per-group rate limit state (non-admin replies)
+        self._connection_lock = threading.Lock()
+        self._connection_failures = 0
+        self._last_connection_alert = float('-inf')
         self._rate_lock = threading.Lock()
         self._group_last_reply: dict[str, float] = {}
         self._group_hour_buckets: dict[str, deque[float]] = {}
@@ -1399,6 +1402,26 @@ class SessionRuntime:
                     (str(exc)[:200], time.time(), task_id),
                 )
             return ProcessOutcome(accepted=True, ambient_only=True, reason="auto_url_skipped")
+
+    def _record_connection(self, failed: bool, group_id: str = "") -> None:
+        with self._connection_lock:
+            if not failed:
+                self._connection_failures = 0
+                return
+            self._connection_failures += 1
+            now = time.monotonic()
+            alert = self._connection_failures >= 3 and now - self._last_connection_alert >= 600
+            if alert:
+                self._last_connection_alert = now
+        if group_id:
+            with self.db.transaction() as conn:
+                self._enqueue_outbound_in_tx(
+                    conn, conversation_id=group_id,
+                    items=(OutboundItem(kind="text", text="暂时连不上模型，请稍后再试。"),),
+                )
+            self._notify_outbound()
+        if alert:
+            self.notify_admin("群聊服务连续多次连接模型失败，请检查网络和模型服务。")
 
     def handle_event(self, event: InboundEvent) -> ProcessOutcome:
         """Process one inbound event synchronously (safe to run inside worker or directly in CLI/tests)."""
@@ -2621,13 +2644,18 @@ class SessionRuntime:
                         )
 
                     if planner_decision.action == "skip":
+                        self._record_connection(
+                            planner_decision.connection_failed,
+                            event.conversation_id if effective_mentioned and event.is_group else "",
+                        )
+                        skip_reason = "planner_connection_failed" if planner_decision.connection_failed else "planner_skip"
                         if claimed_group_prompt:
                             self._release_group_prompt(scope.scope_id, actor.user_id, claimed_prompt_text)
                         with self.db.transaction() as conn:
                             now_d = time.time()
                             conn.execute(
-                                "UPDATE inbox_tasks SET status = 'done', error = 'planner_skip', updated_at = ? WHERE task_id = ?",
-                                (now_d, task_id),
+                                "UPDATE inbox_tasks SET status = 'done', error = ?, updated_at = ? WHERE task_id = ?",
+                                (skip_reason, now_d, task_id),
                             )
                             for btid in batched_task_ids:
                                 conn.execute(
@@ -2638,7 +2666,7 @@ class SessionRuntime:
                         return ProcessOutcome(
                             accepted=True,
                             ambient_only=True,
-                            reason="planner_skip",
+                            reason=skip_reason,
                             input_tokens=planner_decision.input_tokens,
                             output_tokens=planner_decision.output_tokens,
                         )
@@ -2765,6 +2793,7 @@ class SessionRuntime:
                     allow_tools=allow_turn_tools,
                     mounted_tools=mounted_tools,
                 )
+                self._record_connection(False)
                 inflight_handed_off = True
             except Exception as exc:
                 # Release claimed followers, mark leader failed, and release prompt dedup lock on any crash
@@ -2781,6 +2810,10 @@ class SessionRuntime:
                             "UPDATE inbox_tasks SET status = 'pending', error = '', updated_at = ? WHERE task_id = ? AND status = 'claimed'",
                             (now_r, btid),
                         )
+                if isinstance(exc, CONNECTION_ERRORS):
+                    self._record_connection(
+                        True, event.conversation_id if effective_mentioned and event.is_group else "",
+                    )
                 raise
             finally:
                 if not inflight_handed_off:
