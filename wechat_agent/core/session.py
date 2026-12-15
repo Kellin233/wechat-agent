@@ -1325,6 +1325,8 @@ class SessionRuntime:
                 max_video_duration_s=max(0, int(self.config.video_max_duration_s)),
                 bilibili_max_duration_s=max(0, int(self.config.bilibili_video_max_duration_s)),
                 cache_ttl_s=max(0.0, float(self.config.url_cache_ttl_s)),
+                db=self.db,
+                scope_id=scope.scope_id,
             )
             if not summary_text and not media_items:
                 with self._rate_lock:
