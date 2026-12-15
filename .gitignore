@@ -3,6 +3,8 @@ __pycache__/
 *.pyc
 .pytest_cache/
 data/
+wechatauto_logs/
+adapters/windows_wechat/.local/
 .env
 *.egg-info/
 .DS_Store

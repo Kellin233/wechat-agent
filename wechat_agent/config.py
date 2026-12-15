@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -98,6 +98,12 @@ class AgentConfig:
     auto_url_async: bool = False
     url_cache_ttl_s: float = 3600.0
     auto_url_dedup_window_s: float = 1800.0
+    dashscope_api_key: str = field(default="", repr=False)
+    voice_input: bool = True
+    voice_output: bool = True
+    voice_group_all: bool = False
+    voice_max_duration: int = 30
+    voice_id: str = "longanyang"
 
     @property
     def db_path(self) -> Path:
@@ -131,7 +137,16 @@ class AgentConfig:
             "AGENT_HEARTFLOW_SILENCE_WAKE", "0"
         ).strip().lower() in ("1", "true", "on", "yes")
 
+        def flag(name, default):
+            return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
+
         return cls(
+            dashscope_api_key=os.getenv("DASHSCOPE_API_KEY", "").strip(),
+            voice_input=flag("VOICE_INPUT_ENABLED", "1"),
+            voice_output=flag("VOICE_OUTPUT_ENABLED", "1"),
+            voice_group_all=flag("VOICE_GROUP_TRANSCRIBE_ALL", "0"),
+            voice_max_duration=max(1, min(30, int(os.getenv("VOICE_MAX_DURATION", "30")))),
+            voice_id=os.getenv("VOICE_ID", "longanyang").strip() or "longanyang",
             provider=os.getenv("AGENT_PROVIDER", "codex").strip().lower(),
             codex_auth_path=Path(os.getenv("CODEX_AUTH_PATH", "~/.codex/auth.json")).expanduser(),
             codex_model=os.getenv("CODEX_MODEL", "gpt-5.3-codex").strip(),

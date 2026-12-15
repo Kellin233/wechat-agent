@@ -634,7 +634,7 @@ class TurnCoalescer:
                 first_at=t_mono,
                 last_at=t_mono,
                 co_senders=[sender_name],
-                primary_norm=norm_prompt,
+                primary_norm=norm_prompt if prompt_dedup_eligible else "",
                 leader_privileged=is_privileged_actor,
             )
             self.burst_buffers[bkey] = buf

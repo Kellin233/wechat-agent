@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from wechat_agent.config import AgentConfig
 from wechat_agent.core.tools import ToolRegistry
+from wechat_agent.core.voice import register_voice_tools
 from wechat_agent.tools.analytics import register_analytics_tools
 from wechat_agent.tools.builtin import register_builtin_tools
 from wechat_agent.tools.core_primitives import register_core_primitives
@@ -22,6 +23,7 @@ def register_all_tools(registry: ToolRegistry, *, config: AgentConfig) -> None:
         personas_dir=config.personas_dir,
         default_persona=config.default_persona,
     )
+    register_voice_tools(registry)
     register_quote_tools(registry)
     register_analytics_tools(registry)
     register_web_tools(registry)

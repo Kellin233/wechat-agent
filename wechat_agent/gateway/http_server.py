@@ -86,6 +86,7 @@ def make_http_server(
     *,
     host: str | None = None,
     port: int | None = None,
+    test_peer: str = "",
 ) -> ThreadingHTTPServer:
     bind_host = host if host is not None else runtime.config.host
     bind_port = port if port is not None else runtime.config.port
@@ -218,6 +219,24 @@ def make_http_server(
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return
 
+            if test_peer:
+                allowed = parsed.path == "/wechat/agent/result" or (
+                    parsed.path in ("/wechat/agent/events", "/wechat/agent/voice-policy")
+                    and body.get("conversationId") == test_peer
+                    and (
+                        (test_peer.endswith("@chatroom") and (
+                            parsed.path.endswith("voice-policy")
+                            or (body.get("isGroup") and body.get("senderId")
+                                and body.get("senderId") != test_peer)
+                        ))
+                        or (not test_peer.endswith("@chatroom") and not body.get("isGroup")
+                            and body.get("senderId", test_peer) == test_peer)
+                    )
+                )
+                if not allowed:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "outside_voice_test"})
+                    return
+
             if parsed.path == "/wechat/agent/heartbeat":
                 res = runtime.sync_heartbeat(
                     startup=bool(body.get("startup")),
@@ -301,6 +320,18 @@ def make_http_server(
                     self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "draft_not_found"})
                     return
                 self._send_json(HTTPStatus.OK, {"ok": True, "draft": updated.to_dict()})
+                return
+
+            if parsed.path == "/wechat/agent/voice-policy":
+                cid = str(body.get("conversationId") or "").strip()
+                group = cid.endswith("@chatroom")
+                scope_id = ("group:" if group else "dm:") + cid
+                enabled = bool(cid and (not group or runtime.is_group_enabled(cid))
+                               and runtime.speech.enabled(scope_id, "input"))
+                self._send_json(HTTPStatus.OK, {
+                    "input": enabled,
+                    "all": enabled and group and runtime.speech.enabled(scope_id, "all"),
+                })
                 return
 
             if parsed.path == "/wechat/agent/events":
@@ -389,6 +420,8 @@ def make_http_server(
 
                 event = InboundEvent(
                     event_id=event_id,
+                    voice_b64=str(body.get("voiceBase64") or ""),
+                    voice_reference=str(body.get("voiceReference") or "").strip(),
                     conversation_id=conv_id,
                     is_group=is_group,
                     sender_id=str(body.get("senderId") or conv_id),

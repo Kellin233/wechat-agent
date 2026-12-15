@@ -103,6 +103,7 @@ class AgentLoop:
         trace_sink: TraceSink | None = None,
         allow_tools: bool = True,
         mounted_tools: frozenset[str] = frozenset(),
+        voice_input: bool = False,
     ) -> LoopResult:
         deadline = time.monotonic() + self._turn_timeout_s
         working_messages: list[dict[str, Any]] = list(messages)
@@ -198,7 +199,22 @@ class AgentLoop:
                 call_error = ""
                 result_summary = ""
 
-                if not allow_tools:
+                if tc.name == "send_voice" and (
+                    "send_voice" not in mounted_tools or collected_media or len(resp.tool_calls) != 1
+                ):
+                    deny_reason = call_error = "请用文字回复，语音不可用或已有其他消息。"
+                    payload = {"ok": False, "error": deny_reason}
+                elif voice_input and (
+                    tc.name in {"forget", "run_code", "new_session", "save_self_preference"}
+                    or (self._registry.get(tc.name) is not None and self._registry.get(tc.name).admin_only)
+                    or tc.name in {"remember", "remember_group", "remember_member", "persona"}
+                    or tc.name.startswith(("delete_", "grant_", "revoke_", "toggle_", "update_"))
+                    or (tc.name == "reminder" and tc.arguments.get("action") not in ("add", "list"))
+                    or (tc.name == "memory" and tc.arguments.get("action") != "list")
+                ):
+                    deny_reason = call_error = "敏感操作需要本人重新发送文字指令。"
+                    payload = {"ok": False, "error": deny_reason}
+                elif not allow_tools:
                     deny_reason = "tools_disabled_for_turn"
                     call_error = deny_reason
                     payload: dict[str, Any] = {"ok": False, "error": deny_reason}
@@ -332,6 +348,10 @@ class AgentLoop:
                 }
                 working_messages.append(tool_msg)
                 turn_messages.append(tool_msg)
+            if collected_media and collected_media[0].kind == "voice":
+                final_text = collected_media[0].text
+                turn_messages.append({"role": "assistant", "content": final_text})
+                break
         else:
             # Exhausted max_model_turns while still requesting tools; force clean text fallback
             if not final_text:
@@ -339,7 +359,7 @@ class AgentLoop:
                 turn_messages.append({"role": "assistant", "content": final_text})
 
         outbound: list[OutboundItem] = []
-        if final_text:
+        if final_text and not any(it.kind == "voice" for it in collected_media):
             outbound.append(OutboundItem(kind="text", text=final_text))
         outbound.extend(collected_media)
 
