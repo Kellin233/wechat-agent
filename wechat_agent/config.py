@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -37,6 +37,10 @@ class AgentConfig:
     port: int = 8787
     agent_token: str = ""
     admin_user_id: str = ""
+    budget_daily: str = "5"
+    budget_monthly: str = "50"
+    group_budgets: str = "{}"
+    budget_holidays: str = ""
 
     data_dir: Path = Path("./data")
     personas_dir: Path = Path("./personas")
@@ -98,6 +102,15 @@ class AgentConfig:
     auto_url_async: bool = False
     url_cache_ttl_s: float = 3600.0
     auto_url_dedup_window_s: float = 1800.0
+    dashscope_api_key: str = field(default="", repr=False)
+    voice_input: bool = True
+    voice_output: bool = True
+    voice_group_all: bool = False
+    voice_max_duration: int = 30
+    voice_id: str = "longanyang"
+    voice_profiles: dict = field(default_factory=dict, compare=False)
+    voice_chances: tuple[int, int] | None = None
+    managed_console: bool = False
 
     @property
     def db_path(self) -> Path:
@@ -131,7 +144,16 @@ class AgentConfig:
             "AGENT_HEARTFLOW_SILENCE_WAKE", "0"
         ).strip().lower() in ("1", "true", "on", "yes")
 
+        def flag(name, default):
+            return os.getenv(name, default).strip().lower() in ("1", "true", "yes", "on")
+
         return cls(
+            dashscope_api_key=os.getenv("DASHSCOPE_API_KEY", "").strip(),
+            voice_input=flag("VOICE_INPUT_ENABLED", "1"),
+            voice_output=flag("VOICE_OUTPUT_ENABLED", "1"),
+            voice_group_all=flag("VOICE_GROUP_TRANSCRIBE_ALL", "0"),
+            voice_max_duration=max(1, min(30, int(os.getenv("VOICE_MAX_DURATION", "30")))),
+            voice_id=os.getenv("VOICE_ID", "longanyang").strip() or "longanyang",
             provider=os.getenv("AGENT_PROVIDER", "codex").strip().lower(),
             codex_auth_path=Path(os.getenv("CODEX_AUTH_PATH", "~/.codex/auth.json")).expanduser(),
             codex_model=os.getenv("CODEX_MODEL", "gpt-5.3-codex").strip(),
@@ -145,6 +167,10 @@ class AgentConfig:
             host=os.getenv("AGENT_HOST", "127.0.0.1").strip(),
             port=int(os.getenv("AGENT_PORT", "8787")),
             agent_token=os.getenv("WECHAT_AGENT_TOKEN", "").strip(),
+            budget_daily=os.getenv("AGENT_BUDGET_DAILY", "5"),
+            budget_monthly=os.getenv("AGENT_BUDGET_MONTHLY", "50"),
+            group_budgets=os.getenv("AGENT_GROUP_BUDGETS", "{}"),
+            budget_holidays=os.getenv("AGENT_BUDGET_HOLIDAYS", ""),
             admin_user_id=os.getenv("WECHAT_ADMIN_ID", "").strip(),
             data_dir=Path(os.getenv("AGENT_DATA_DIR", "./data")).expanduser(),
             personas_dir=Path(os.getenv("AGENT_PERSONAS_DIR", "./personas")).expanduser(),

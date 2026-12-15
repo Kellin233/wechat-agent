@@ -53,6 +53,8 @@ def _h_save_self_preference(ctx: ToolContext, args: dict[str, Any]) -> ToolResul
     if not content:
         return ToolResult(ok=False, llm_summary="记忆内容为空", error="empty_content")
 
+    if "语音" in content and any(word in content for word in ("发", "回复", "接收", "静默", "偏好")):
+        return ToolResult(ok=False, error="语音回复偏好仅临时生效。")
     limit = _auto_memory_limit(ctx)
     if limit <= 0:
         return ToolResult(ok=False, llm_summary="本群已关闭自动特征记录", error="auto_memory_disabled")
