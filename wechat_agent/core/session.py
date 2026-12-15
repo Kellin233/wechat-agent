@@ -1327,6 +1327,8 @@ class SessionRuntime:
                 cache_ttl_s=max(0.0, float(self.config.url_cache_ttl_s)),
             )
             if not summary_text and not media_items:
+                with self._rate_lock:
+                    self._recent_scope_urls.pop((scope.scope_id, url_key), None)
                 with self.db.transaction() as conn:
                     conn.execute(
                         "UPDATE inbox_tasks SET status = 'done', error = 'auto_url_unreadable_skipped', updated_at = ? WHERE task_id = ?",
@@ -1652,6 +1654,33 @@ class SessionRuntime:
             )
 
             normalized_event_text = event.text if is_voice else (parsed.content or event.text)
+            # A stale WeChat mention may omit the status suffix on the current display name.
+            # Only infer an exact short token when no other recipient or namesake is known.
+            if scope.scope_type == "group" and "@" in normalized_event_text and not event.mentioned_user_ids:
+                tokens = {m.group(1) for m in _AT_MENTION_TOKEN_RE.finditer(normalized_event_text)}
+                candidates = {
+                    token for token in tokens if len(token) >= 2 and token not in self_names
+                    and any(name.startswith(token) and _MENTION_STATUS_SUFFIX_RE.fullmatch(name[len(token):])
+                            for name in self_names)
+                }
+                if candidates:
+                    for member in conn.execute(
+                        "SELECT display_name, aliases_json FROM known_members WHERE scope_id=? AND user_id<>?",
+                        (scope.scope_id, event.account_id),
+                    ):
+                        candidates.discard(member["display_name"])
+                        try:
+                            aliases = json.loads(member["aliases_json"] or "[]")
+                        except ValueError:
+                            candidates.clear()
+                            break
+                        if not isinstance(aliases, list):
+                            candidates.clear()
+                            break
+                        candidates.difference_update(a for a in aliases if isinstance(a, str))
+                        if not candidates:
+                            break
+                    self_names = (*self_names, *sorted(candidates, key=len, reverse=True))
             effective_mentioned = bool(
                 event.mentioned
                 or (

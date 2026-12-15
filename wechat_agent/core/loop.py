@@ -13,6 +13,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
+import httpx
+
 from wechat_agent.config import AgentConfig
 from wechat_agent.core.tools import ToolContext, ToolRegistry
 from wechat_agent.memory.service import ScopedMemory
@@ -129,6 +131,11 @@ class AgentLoop:
         total_output_tokens = 0
         final_text = ""
         last_tool_summary = ""
+        findings: list[str] = []
+        synthesis_reserve_s = 6.0
+
+        def partial_reply() -> str:
+            return "本轮查询未完成，先给你已查到的内容：\n" + "\n\n".join(findings[-2:])
 
         for _ in range(self._max_model_turns):
             remaining = deadline - time.monotonic()
@@ -140,11 +147,14 @@ class AgentLoop:
                             "剩余内容尚未完成。"
                         )
                     else:
-                        final_text = "刚才处理超时了，请再发一次试试～"
+                        final_text = partial_reply() if findings else "刚才处理超时了，请再发一次试试～"
+                    turn_messages.append({"role": "assistant", "content": final_text})
                 break
 
             # If tool budget is exhausted, strip tools so the model produces a final answer
             tools_for_call = allowed_schemas if tool_calls_used < self._max_tool_calls else ()
+            if findings and remaining < synthesis_reserve_s:
+                tools_for_call = ()
             try:
                 resp = self._provider.chat(
                     instructions=instructions,
@@ -153,7 +163,11 @@ class AgentLoop:
                     timeout_s=min(remaining, 35.0),
                     session_key=scope.scope_id,
                 )
-            except Exception:
+            except Exception as exc:
+                if findings and not collected_media and isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+                    final_text = partial_reply()
+                    turn_messages.append({"role": "assistant", "content": final_text})
+                    break
                 if collected_media:
                     final_text = last_tool_summary.strip() or (
                         f"本轮模型响应超时，已保留 {len(collected_media)} 项图片/文件产物，"
@@ -222,6 +236,9 @@ class AgentLoop:
                     deny_reason = "tool_call_budget_exceeded"
                     call_error = deny_reason
                     payload = {"ok": False, "error": deny_reason}
+                elif findings and tc.name in {"web_search", "read_url"} and deadline - t0 < synthesis_reserve_s:
+                    deny_reason = call_error = "turn_timeout_exceeded"
+                    payload = {"ok": False, "error": deny_reason}
                 elif time.monotonic() >= deadline:
                     deny_reason = "turn_timeout_exceeded"
                     call_error = deny_reason
@@ -284,6 +301,11 @@ class AgentLoop:
                                 result_summary = result.llm_summary or result.display_text
                                 if result_summary:
                                     last_tool_summary = result_summary
+                                if result.ok and tc.name in {"web_search", "read_url"} and result.display_text:
+                                    # Only user-facing web results, never internal tool payloads or memory.
+                                    snippet = result.display_text.strip().replace("@", "＠")[:420]
+                                    if snippet and snippet not in findings:
+                                        findings.append(snippet)
                                 if result.outbound_media:
                                     collected_media.extend(result.outbound_media)
                                 # If `read_skill` activates a skill with declared tools, mount them for next turns
@@ -355,7 +377,7 @@ class AgentLoop:
         else:
             # Exhausted max_model_turns while still requesting tools; force clean text fallback
             if not final_text:
-                final_text = "工具调用达到上限，先帮你收个尾：如需进一步查询可以再告诉我～"
+                final_text = partial_reply() if findings else "工具调用达到上限，先帮你收个尾：如需进一步查询可以再告诉我～"
                 turn_messages.append({"role": "assistant", "content": final_text})
 
         outbound: list[OutboundItem] = []

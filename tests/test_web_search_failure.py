@@ -288,6 +288,8 @@ def test_duckduckgo_challenge_page_is_failure_without_tavily_key(
                 200,
                 text="<html><body>Unfortunately, bots use DuckDuckGo too. anomaly challenge</body></html>",
             )
+        if request.url.host == "cn.bing.com":
+            return httpx.Response(200, text="not an RSS feed")
         raise AssertionError(f"unexpected host {request.url.host}")
 
     _install_transport(monkeypatch, handler)
@@ -296,9 +298,9 @@ def test_duckduckgo_challenge_page_is_failure_without_tavily_key(
 
     assert res.ok is False
     assert res.data["degraded"] is True
-    assert res.data["providers_tried"] == ["duckduckgo"]
-    assert 1 <= res.data["attempts"] <= 2
-    assert len(calls) <= 2
+    assert res.data["providers_tried"] == ["duckduckgo", "bing"]
+    assert res.data["attempts"] == 2
+    assert calls == ["html.duckduckgo.com", "cn.bing.com"]
     assert "联网检索暂不可用" in res.llm_summary
     assert "已检索" not in res.llm_summary
 
