@@ -36,11 +36,11 @@ from wechat_agent.tools.all import register_all_tools
 from wechat_agent.types import InboundEvent, MediaAttachment
 
 
-def build_runtime(config: AgentConfig) -> SessionRuntime:
+def build_runtime(config: AgentConfig, db: Database | None = None) -> SessionRuntime:
     config.data_dir.mkdir(parents=True, exist_ok=True)
     config.media_dir.mkdir(parents=True, exist_ok=True)
     config.stickers_dir.mkdir(parents=True, exist_ok=True)
-    db = Database(config.db_path)
+    db = db if db is not None else Database(config.db_path)
 
     planner_provider: Any = None
     if config.provider == "openai_compat":

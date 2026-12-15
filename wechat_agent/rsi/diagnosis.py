@@ -1270,6 +1270,7 @@ def run_diagnosis_batch(
     scan_max_messages: int = 400,
     max_turns_per_scope: int = 20,
     bot_names: Sequence[str] = (),
+    allowed_peers=None,
 ) -> dict[str, Any]:
     """Run one offline diagnosis pass, strictly grouped by scope.
 
@@ -1338,6 +1339,8 @@ def run_diagnosis_batch(
     errors: list[str] = []
 
     for scope_id in sorted(groups):
+        if allowed_peers is not None and scope_id.partition(":")[2] not in allowed_peers:
+            continue
         group = groups[scope_id]
         scope_signals = group["signals"]
         scope_turns = group["turns"]

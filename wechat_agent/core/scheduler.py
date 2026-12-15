@@ -27,7 +27,7 @@ def _next_trigger(prev_ts: float, repeat_spec: str) -> float | None:
     return None
 
 
-def fire_due_reminders(db: Database, *, now: float | None = None) -> list[str]:
+def fire_due_reminders(db: Database, *, now: float | None = None, allowed_peers=None) -> list[str]:
     """Atomically transition due reminders and enqueue their outbound messages in ONE transaction."""
     ts = now if now is not None else time.time()
     enqueued: list[str] = []
@@ -43,6 +43,8 @@ def fire_due_reminders(db: Database, *, now: float | None = None) -> list[str]:
         ).fetchall()
 
         for r in rows:
+            if allowed_peers is not None and r["conversation_id"] not in allowed_peers:
+                continue
             rid = int(r["id"])
             conv_id = str(r["conversation_id"])
             is_group = str(r["scope_id"]).startswith("group:")
@@ -77,7 +79,7 @@ def fire_due_reminders(db: Database, *, now: float | None = None) -> list[str]:
     return enqueued
 
 
-def claim_due_digests(db: Database, *, now_dt: datetime | None = None) -> list[tuple[str, str, str]]:
+def claim_due_digests(db: Database, *, now_dt: datetime | None = None, allowed_peers=None) -> list[tuple[str, str, str]]:
     """Atomically claim groups whose daily digest HH:MM has arrived today.
 
     Returns list of `(scope_id, conversation_id, biz_date)`.
@@ -98,6 +100,8 @@ def claim_due_digests(db: Database, *, now_dt: datetime | None = None) -> list[t
             (today_str,),
         ).fetchall()
         for r in rows:
+            if allowed_peers is not None and r["conversation_id"] not in allowed_peers:
+                continue
             target_hhmm = str(r["digest_time"]).strip()
             if hhmm_now >= target_hhmm:
                 conn.execute(
@@ -124,6 +128,7 @@ class BackgroundScheduler:
         consolidation_join_timeout_s: float = 5.0,
         interval_s: float = 10.0,
     ) -> None:
+        self.allowed_peers = None
         self._db = db
         self._on_outbound_added = on_outbound_added
         self._on_digest_due = on_digest_due
@@ -154,6 +159,8 @@ class BackgroundScheduler:
 
     def stop(self) -> None:
         self._stop.set()
+        if self._thread and self._thread is not threading.current_thread():
+            self._thread.join(timeout=5)
         with self._consolidation_lock:
             thread = self._consolidation_thread
         if thread is not None and thread.is_alive():
@@ -187,11 +194,11 @@ class BackgroundScheduler:
                     self._consolidation_thread = None
 
     def tick_once(self) -> None:
-        fired = fire_due_reminders(self._db)
+        fired = fire_due_reminders(self._db, allowed_peers=self.allowed_peers)
         if fired:
             self._on_outbound_added()
         if self._on_digest_due is not None:
-            for scope_id, conv_id, biz_date in claim_due_digests(self._db):
+            for scope_id, conv_id, biz_date in claim_due_digests(self._db, allowed_peers=self.allowed_peers):
                 try:
                     self._on_digest_due(scope_id, conv_id, biz_date)
                 except Exception as exc:
