@@ -95,6 +95,9 @@ wechat-agent-server
 ---
 name: 可莉
 aliases: [可莉, 火花骑士]
+voice_id: longhuhu_v3
+voice_role: 可爱孩童
+voice_rate: 1.04
 repeat_breakers:
   - 打断施法！再复读可莉要丢蹦蹦炸弹啦～
 ---
@@ -103,7 +106,58 @@ repeat_breakers:
 
 在聊天中发 `/人设 <name>` 即可切换（支持按群独立设置）。
 
+## 语音与试听
+
+在本地 `.env` 配置北京地域的 `DASHSCOPE_API_KEY`。在仓库根目录运行下面的命令，会将四句固定示例送到百炼合成，按实际用量计费。打开 `data/voice_preview/index.html` 可离线对比播放。无需启动微信。
+
+```powershell
+.venv\Scripts\python.exe -X utf8 scripts\voice_preview.py
+.venv\Scripts\python.exe -X utf8 scripts\voice_preview.py --persona klee --emotion happy sad
+```
+
+人设文件中的 `voice_id` 优先于全局 `VOICE_ID`。可填写 `voice_fallback` 指定备用音色，`voice_rate` 范围为 0.5 到 2。龙呼呼支持 `voice_role`，如可爱孩童、元气少女。内置的龙呼呼、龙安欢和龙安洋使用标准情绪指令。其他音色按各自支持的格式填写 `voice_style`。合成超过 30 秒或配置的更短上限时改发文字。
+
+仅使用获授权的 WAV 样本。第一条命令上传样本到百炼，等待复刻完成并绑定。第二条仅解除本地绑定。复刻 ID 保存在人设目录下的 `.voices/`，原始录音由你自行保管。
+
+```powershell
+.venv\Scripts\python.exe -X utf8 scripts\voice_enroll.py sample.wav --authorized --persona klee
+.venv\Scripts\python.exe -X utf8 scripts\voice_enroll.py --reset --persona klee
+```
+
+已有复刻音色可用 `--bind VOICE_ID --persona klee` 绑定。解绑后可用 `--delete VOICE_ID --confirm-delete` 永久删除云端音色，先确认其他应用也已停止使用。可莉与刻晴使用各自绑定的复刻音色。复刻合成失败时，试听会提示错误，聊天会改发文字。其他人设收到 400 或 404 错误时可尝试备用音色。
+
 ---
+
+## Windows 本机控制台
+
+默认提供可莉和刻晴，新会话预选可莉。每个会话可在「会话管理」单独选择人设。已绑定的复刻音色优先使用，绑定信息保存在本机 `personas/.voices/`，不会随代码提交。
+
+双击 [open_console.bat](open_console.bat) 打开已登录的本机管理页面。首次打开时白名单为空，自动回复关闭。访问令牌由启动器传入，请勿分享本地访问链接和 `data/console/access`。关闭浏览器标签页不会停止后台回复，请使用「停止服务」或「退出控制台」。
+
+- 在「会话管理」搜索微信好友或群聊，可分多次搜索后统一保存。每个会话都需要单独启用。群聊默认只接收提及自己的文字消息，好友语音转写和语音回复可分别开启。
+- 在「运行概览」点击「启动回复」并确认账号和目标会话。修改配置前先暂停。恢复时从最新消息开始监听。
+- 群聊沿用原有的回复判断、限频、连发合并和文字分段规则。开启接收所有新文字后，普通群消息也会参与判断。决定回复后可选择文字、语音或两者搭配。语音一般不超过 15 秒，明确要求长语音时最多 30 秒。
+- 「运行概览」和「运行记录」显示近期处理进度、排队数和桌面重连次数。微信发送前会等待键鼠空闲 2 秒。录音结束后检查浮窗，无法确认安全关闭时暂停桌面发送。请检查微信录音窗口及默认麦克风，确认后停止并重新启动回复。发送结果不确定的消息不会自动重发。
+- 「运行记录」可按会话翻页查看 Agent 收到的消息和发出的任务，显示发送人、正文、时间和投递状态。语音显示可用的转写或朗读稿。新发送任务会记录当时的账号和人设，旧记录只显示已保存的信息。
+- 「模拟聊天」使用临时会话，不会在微信发送。模拟和试听会实际调用配置的模型，计入控制台独立账本 `data/console/agent.db`。请在 `.env` 配置 `DEEPSEEK_API_KEY` 和 `DASHSCOPE_API_KEY`。
+- 测试使用临时数据库和模拟服务。安装可选 Python 测试依赖 `playwright` 并确保本机已安装 Edge 后，执行 `python -m pytest tests/test_local_console.py -q` 可包含无头浏览器用例。
+
+## 费用与预算
+
+在 `.env` 设置 `AGENT_BUDGET_DAILY` 和 `AGENT_BUDGET_MONTHLY`，默认每天 5 元、每月 50 元，0 表示停止调用。按北京时间、每个数据库独立累计。群聊可追加更低的限额，例如 `AGENT_GROUP_BUDGETS={"123@chatroom":{"daily":1,"monthly":10}}`。重启服务后配置生效。
+
+正式运行时，管理员从 `WECHAT_ADMIN_ID` 对应的私聊发送 `/费用` 可查看今天和本月的用量。支持 `/费用 今天 消息`、`/费用 本月 会话`、`/费用 本月 人设` 和 `/费用 本月 日期`。消息维度按触发请求的事件 ID 汇总。达到 80% 和余额不足时，每个周期各提醒一次。测试服务关闭管理员私信，使用下方本地查询。
+
+```powershell
+.venv\Scripts\python.exe -X utf8 scripts\usage_report.py
+.venv\Scripts\python.exe -X utf8 scripts\usage_report.py --period 2026-12 --by 人设
+.venv\Scripts\python.exe -X utf8 scripts\usage_report.py --db data/voice_test/group/agent.db --by 消息
+.venv\Scripts\python.exe -X utf8 scripts\usage_report.py --db data/voice_test/agent.db
+```
+
+本地账本从启用时开始记录，包含模型调用、Agent 语音合成和转写。试听使用默认数据库。独立探测脚本、复刻管理、第三方工具和其他应用的开销不在其中。用量表不存消息正文、音频或密钥。模型与语音使用 [DeepSeek 标价](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) 和 [百炼北京地域标价](https://help.aliyun.com/zh/model-studio/model-pricing) 折算。DeepSeek Flash 和 V4 Pro 按请求开始时段及缓存计费，内置 2026、2027 年放假日期，可用 `AGENT_BUDGET_HOLIDAYS` 补充。其他模型标为未定价，金额不计入预算。优惠、免费额度及供应商计量差异以实际账单为准。
+
+每次请求先在 SQLite 事务中预留额度，完成后按返回用量结算。DeepSeek 输入按请求大小保守预留，输出按剩余额度限制，单次最多 8192 tokens。用量缺失时记录估算，超时或中断时保留预留金额，明确拒绝的请求释放额度。预算用于本地控制，不能保证供应商扣款绝对不超限。
 
 ## License
 

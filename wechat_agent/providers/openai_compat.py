@@ -11,9 +11,12 @@ from typing import Any, Sequence
 import httpx
 
 from wechat_agent.types import LLMResponse, ToolCall
+from wechat_agent.providers.tls import client_verify
 
 
 class OpenAICompatProvider:
+    billing = None
+
     def __init__(
         self,
         *,
@@ -24,7 +27,7 @@ class OpenAICompatProvider:
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._model = model
-        self._client = httpx.Client()
+        self._client = httpx.Client(verify=client_verify())
 
     def chat(
         self,
@@ -35,7 +38,6 @@ class OpenAICompatProvider:
         timeout_s: float = 40.0,
         session_key: str = "",
     ) -> LLMResponse:
-        del session_key
         full_messages: list[dict[str, Any]] = [
             {"role": "system", "content": instructions},
             *messages,
@@ -52,16 +54,17 @@ class OpenAICompatProvider:
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
 
-        resp = self._client.post(
-            f"{self._base_url}/chat/completions",
-            headers=headers,
-            json=body,
-            timeout=timeout_s,
-        )
-        if resp.status_code >= 400:
-            raise RuntimeError(f"OpenAI-compat HTTP {resp.status_code}: {resp.text[:300]}")
+        def send():
+            resp = self._client.post(
+                f"{self._base_url}/chat/completions", headers=headers, json=body, timeout=timeout_s,
+            )
+            if resp.status_code >= 400:
+                error = RuntimeError(f"OpenAI-compat HTTP {resp.status_code}: {resp.text[:300]}")
+                error.rejected = resp.status_code < 500
+                raise error
+            return resp.json()
 
-        data = resp.json()
+        data = self.billing.chat(body, session_key, send) if self.billing else send()
         choice = (data.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
         content = str(msg.get("content") or "").strip()

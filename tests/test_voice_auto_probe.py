@@ -2,7 +2,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from adapters.windows_wechat.voice import record_once, temporary_input
+from adapters.windows_wechat.voice import RecordingUnresolved, VoiceChat, record_once, temporary_input
 
 
 def test_restores_distinct_roles_after_failure():
@@ -97,6 +97,21 @@ def test_chat_changed_during_playback():
     desktop.cancel.assert_called_once()
 
 
+def test_start_click_error_still_checks_for_leftover():
+    desktop = Mock()
+    desktop.start_recording.side_effect = OSError()
+    with pytest.raises(OSError):
+        record_once(desktop, Mock())
+    desktop.finish_recording.assert_called_once()
+
+
+def test_confirmed_bubble_still_checks_for_leftover():
+    desktop = Mock()
+    desktop.voice_ids.side_effect = [{1}, {1, 2}]
+    record_once(desktop, Mock())
+    desktop.finish_recording.assert_called_once()
+
+
 def test_ambiguous_send_is_never_retried():
     desktop = Mock()
     send = desktop.button.return_value
@@ -105,3 +120,48 @@ def test_ambiguous_send_is_never_retried():
         record_once(desktop, Mock())
     send.Click.assert_called_once()
     desktop.cancel.assert_not_called()
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_cleanup_only_own_recorder(monkeypatch, same):
+    monkeypatch.setattr("adapters.windows_wechat.voice.time.sleep", lambda _: None)
+    chat = VoiceChat.__new__(VoiceChat)
+    chat.check_target = Mock()
+    entry = Mock(Name="发语音")
+    cancel = Mock(Name="取消")
+    cancel.GetRuntimeId.return_value = [1] if same else [2]
+    chat.cancel_id = (1,)
+    chat.cancel_clicked = False
+    chat.buttons = Mock(side_effect=[[cancel]] * 4 + [[entry]])
+    if same:
+        chat.finish_recording()
+        cancel.Click.assert_called_once()
+    else:
+        with pytest.raises(RecordingUnresolved):
+            chat.finish_recording()
+        cancel.Click.assert_not_called()
+
+
+def test_stuck_popup_pauses_even_if_bubble_appears():
+    desktop = Mock()
+    desktop.voice_ids.side_effect = [{1}, {1, 2}]
+    desktop.finish_recording.side_effect = RuntimeError("stuck")
+    with pytest.raises(RecordingUnresolved):
+        record_once(desktop, Mock())
+    assert desktop.submitted
+
+
+def test_start_click_took_effect_then_raised(monkeypatch):
+    monkeypatch.setattr("adapters.windows_wechat.voice.time.sleep", lambda _: None)
+    chat = VoiceChat.__new__(VoiceChat)
+    chat.check_target = Mock()
+    chat.voice_ids = Mock(return_value=set())
+    chat.stop = None
+    entry = Mock(Name="发语音")
+    entry.Click.side_effect = OSError("UIA")
+    cancel = Mock(Name="取消")
+    cancel.GetRuntimeId.return_value = [8]
+    chat.buttons = Mock(side_effect=[[entry], []] + [[cancel]] * 5 + [[entry]])
+    with pytest.raises(OSError):
+        record_once(chat, Mock())
+    cancel.Click.assert_called_once()

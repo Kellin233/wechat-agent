@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>微信 Agent · 本机控制台</title><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script></head>
+<body><aside><div class="brand"><svg width="36" height="36" viewBox="0 0 36 36" fill="none"><rect width="36" height="36" rx="12" fill="#a8efb3"/><path d="M9 25V14a6 6 0 0 1 6-6h6a7 7 0 0 1 7 7v3a7 7 0 0 1-7 7h-6l-6 4z" fill="#133d35"/><path d="M14 16v2m4-5v8m4-6v4" stroke="#a8efb3" stroke-linecap="round" stroke-width="2"/></svg> 微信 Agent</div>
+<nav></nav><footer><div class="local"><i></i> 本机管理服务</div><small>127.0.0.1 · 8790</small><button id="exit">退出控制台</button></footer></aside>
+<main><header><div><div id="crumb">个人工作台</div><h1>运行概览</h1></div><div class="row"><span class="badge" id="status">正在连接</span><button id="save" class="primary" hidden>保存设置</button></div></header>
+<div id="notice" hidden></div><div id="page"></div></main>
+<dialog><h2 id="question"></h2><p id="detail"></p><form method="dialog" class="row"><button value="cancel">取消</button><button value="ok" class="primary">确认</button></form></dialog>
+<div id="toast" role="status" hidden></div></body></html>

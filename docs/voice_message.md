@@ -77,4 +77,3 @@ voice_pitch: 音调稍低
 - 从小号发送“请用语音告诉我今天心情怎么样”，再发“这次只用文字回复”。确认分别收到可回听的语音和文字。说“先别发语音”后检查静默，发送“可以发语音了”恢复。
 - 本地测试使用 `deepseek-flash`，消息文本和相关对话上下文提交给 DeepSeek，语音识别和合成提交给百炼。音色拒绝风格参数时去掉指令重试一次。运行数据及状态日志在 `data/voice_test/`。
 - 在项目目录运行 `.venv\Scripts\python.exe scripts\voice_test_local.py status` 检查状态。双击 `stop_voice_test.bat` 停止监听，等待正在进行的发送和设备恢复。重启时不重发上一轮遗留的消息。
-

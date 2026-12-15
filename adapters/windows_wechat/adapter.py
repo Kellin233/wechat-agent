@@ -64,8 +64,8 @@ MAX_UPLOAD_IMAGE_SIDE = 1280
 # without a TLS close_notify. Python 3.12 + OpenSSL 3 reports that as
 # SSLEOFError by default. Ignore only that shutdown framing defect; certificate
 # and hostname verification remain fully enabled.
-HTTP_SSL_CONTEXT = ssl.create_default_context()
-if hasattr(ssl, "OP_IGNORE_UNEXPECTED_EOF"):
+HTTP_SSL_CONTEXT = None if TEST_TARGET else ssl.create_default_context()
+if HTTP_SSL_CONTEXT is not None and hasattr(ssl, "OP_IGNORE_UNEXPECTED_EOF"):
     HTTP_SSL_CONTEXT.options |= ssl.OP_IGNORE_UNEXPECTED_EOF
 
 
@@ -1396,7 +1396,10 @@ def _is_supported_msg_type(msg_type: str) -> bool:
     )
 
 
-def main(*, db=None, stop=None, ready=None) -> None:
+def main(*, db=None, stop=None, ready=None, managed=None, report=None) -> None:
+    if managed is not None and (not TEST_TARGET or TARGET not in managed):
+        raise ValueError("Missing managed target")
+    targets = frozenset(managed) if managed is not None else {TARGET}
     stop = stop or threading.Event()
     db = db if db is not None else WeChatDB()
     self_info = db.get_self_info()
@@ -1680,7 +1683,10 @@ def main(*, db=None, stop=None, ready=None) -> None:
                     if TEST_TARGET:
                         if not sender_wxid or sender_wxid == self_username:
                             continue
-                        mentioned = msg_type == "文本"
+                        if not managed:
+                            mentioned = msg_type == "文本"
+                        elif not managed[conv_id]["all"] and not mentioned:
+                            continue
                     mentioned_uids = _resolve_mentioned_user_ids(
                         clean_text,
                         m_map,
@@ -1699,7 +1705,7 @@ def main(*, db=None, stop=None, ready=None) -> None:
                         "senderAliases": sender_aliases,
                         "mentioned": mentioned,
                         "mentionedUserIds": mentioned_uids,
-                        "botGroupNick": bot_group_nick,
+                        "botGroupNick": bot_group_nick or self_nick,
                         "serverMsgId": server_msg_id,
                         "sourceTime": source_time,
                         "ingestMode": "live",
@@ -1736,9 +1742,9 @@ def main(*, db=None, stop=None, ready=None) -> None:
                 raw_dm = str(msg.get("content") or "").strip()
                 dm_base = {
                     "eventId": event_id,
-                    "conversationId": TARGET,
-                    "senderId": TARGET,
-                    "senderName": target_name,
+                    "conversationId": conv_id,
+                    "senderId": conv_id,
+                    "senderName": managed[conv_id]["name"] if managed else target_name,
                     "serverMsgId": server_msg_id,
                     "sourceTime": source_time,
                     "ingestMode": "live",
@@ -1806,7 +1812,7 @@ def main(*, db=None, stop=None, ready=None) -> None:
             finally:
                 inbound_queue.task_done()
 
-    def on_message(msg, listener) -> None:
+    def on_message(msg, listener, peer=TARGET) -> None:
         if stop.is_set():
             return
         if TEST_TARGET and msg.get("type") not in ("文本", "语音"):
@@ -1815,12 +1821,12 @@ def main(*, db=None, stop=None, ready=None) -> None:
         sender_id = int(msg.get("sender_id") or 0)
         if sender_id == 2 or (self_username and sender_username == self_username):
             return
-        if sender_username and sender_username != TARGET:
+        if sender_username and sender_username != peer:
             return
         msg_type = str(msg.get("type") or "")
         if not _is_supported_msg_type(msg_type):
             return
-        inbound_queue.put({"_is_group": False, "_conv_id": TARGET, "_msg": dict(msg)})
+        inbound_queue.put({"_is_group": False, "_conv_id": peer, "_msg": dict(msg)})
 
     def make_group_callback(room_id: str):
         def on_group_message(msg, _listener) -> None:
@@ -1839,7 +1845,22 @@ def main(*, db=None, stop=None, ready=None) -> None:
 
         return on_group_message
 
+    desktop_ready = threading.Event()
+    desktop_failed = threading.Event()
+    if managed:
+        from .managed import DesktopSender
+        sender = DesktopSender(stop, report or (lambda *_: None))
+
     def outbound_loop() -> None:
+        if managed:
+            try:
+                if not sender.connect():
+                    raise RuntimeError("Desktop unavailable")
+            except Exception:
+                desktop_failed.set()
+                return
+            finally:
+                desktop_ready.set()
         if not TEST_TARGET:
             get_gui()
         print("[outbound] sender ready", flush=True)
@@ -1857,10 +1878,10 @@ def main(*, db=None, stop=None, ready=None) -> None:
                 text = str(command.get("text") or "")
 
                 with groups_lock:
-                    is_allowed = (conversation_id == TARGET) or (conversation_id in enabled_groups)
+                    is_allowed = (conversation_id in targets) or (conversation_id in enabled_groups)
                     cached_gname = group_names.get(conversation_id, "")
 
-                if TEST_TARGET and (conversation_id != TEST_TARGET or kind not in ("voice", "text")):
+                if TEST_TARGET and (conversation_id not in targets or kind not in ("voice", "text")):
                     acknowledge(command_id, False, "outside_voice_test")
                     continue
 
@@ -1875,6 +1896,10 @@ def main(*, db=None, stop=None, ready=None) -> None:
                     continue
 
                 display_name = cached_gname or db.get_nickname(conversation_id) or conversation_id
+                if managed and (stop.is_set() or db.wxid != managed[conversation_id]["account"]
+                                or display_name != managed[conversation_id]["name"]):
+                    acknowledge(command_id, False, "managed_target_changed")
+                    continue
                 print(
                     "[outbound]",
                     command_id,
@@ -1909,7 +1934,10 @@ def main(*, db=None, stop=None, ready=None) -> None:
                                 continue
                             if not _is_self_row(row):
                                 continue
-                            if expected_kind == "image":
+                            if expected_kind == "voice":
+                                if row.get("type") in ("语音", "voice"):
+                                    matched_n += 1
+                            elif expected_kind == "image":
                                 if str(row.get("type") or "") == "\u56fe\u7247":
                                     matched_n += 1
                             elif expected_kind == "file":
@@ -1996,7 +2024,8 @@ def main(*, db=None, stop=None, ready=None) -> None:
                         return _title_matches_group(fallback_label)
 
                     if TEST_TARGET:
-                        if not uia or g_name != os.environ.get("WECHAT_TEST_GROUP"):
+                        expected = managed[conversation_id]["name"] if managed else os.environ.get("WECHAT_TEST_GROUP")
+                        if not uia or g_name != expected:
                             return False
                         return (uia.current_chat() == g_name or
                                 (uia.open_chat(g_name, section="群聊") and uia.current_chat() == g_name))
@@ -2053,6 +2082,40 @@ def main(*, db=None, stop=None, ready=None) -> None:
                     return False
 
                 is_group_conv = conversation_id.endswith("@chatroom")
+
+                if managed:
+                    deadline = float(command["createdAt"]) + 30
+                    if report:
+                        sender.report = lambda stage, count: report(stage, count, command_id)
+                    try:
+                        if stop.is_set() or time.time() >= deadline:
+                            acknowledge(command_id, False, "managed_expired")
+                            continue
+                        clips = []
+                        if kind == "voice":
+                            names = json.loads(command["mediaFile"])
+                            if (not isinstance(names, list) or len(names) != 1
+                                    or not re.fullmatch(r"voice_[0-9a-f]{32}\.wav", names[0])):
+                                raise ValueError("Invalid voice manifest")
+                            clips = [http_bytes("/wechat/agent/media/" + names[0])]
+                        result = sender.send(display_name, is_group_conv, text, clips, deadline)
+                        if result in ("verify", "uncertain"):
+                            sender.report("确认发送", sender.recoveries)
+                            if not _verify_in_db(kind, text, timeout_s=5.0):
+                                error = "voice_delivery_uncertain" if clips else "managed_text_unverified"
+                                acknowledge(command_id, False, error)
+                                continue
+                        elif result != "confirmed":
+                            acknowledge(command_id, False, result)
+                            continue
+                        journal.remember(command_id)
+                        receipt_wake.set()
+                    except Exception as exc:
+                        acknowledge(command_id, False, "managed_" + kind + "_" + type(exc).__name__)
+                    finally:
+                        if not sender.blocked:
+                            sender.report("已连接", sender.recoveries)
+                    continue
 
                 if kind == "voice":
                     desktop = None
@@ -2456,18 +2519,29 @@ def main(*, db=None, stop=None, ready=None) -> None:
 
     if TEST_TARGET:
         mark = int(os.environ.get("WECHAT_TEST_START_SEQ") or 0)
-        listener = Listener(db, interval=0.3, watermark={TARGET: mark} if mark else None,
+        listener = Listener(db, interval=0.15 if managed else 0.3, watermark={TARGET: mark} if mark else None,
                             watermark_file="")
     else:
         listener = Listener(db, interval=0.3)
-    if TEST_TARGET and TARGET.endswith("@chatroom"):
+    if managed:
+        from functools import partial
+        for peer, settings in managed.items():
+            if peer.endswith("@chatroom"):
+                group_names[peer] = settings["name"]
+                group_unnamed[peer] = False
+                enabled_groups.add(peer)
+                listener.add_listener(peer, make_group_callback(peer))
+            else:
+                listener.add_listener(peer, partial(on_message, peer=peer))
+    elif TEST_TARGET and TARGET.endswith("@chatroom"):
         group_names[TARGET] = os.environ["WECHAT_TEST_GROUP"]
         group_unnamed[TARGET] = False
         enabled_groups.add(TARGET)
         listener.add_listener(TARGET, make_group_callback(TARGET))
     else:
         listener.add_listener(TARGET, on_message)
-    listener.start()
+    if not managed:
+        listener.start()
     print("[listener] active for", TARGET, flush=True)
 
     def sync_group_listeners(new_enabled: set[str]) -> None:
@@ -2550,6 +2624,13 @@ def main(*, db=None, stop=None, ready=None) -> None:
         daemon=True,
     )
     worker.start()
+    if managed:
+        if not desktop_ready.wait(15) or desktop_failed.is_set():
+            stop.set()
+            raise TimeoutError("Desktop initialization failed")
+        if stop.is_set():
+            return
+        listener.start()
 
     hb_worker = threading.Thread(
         target=heartbeat_loop,
@@ -2581,7 +2662,7 @@ def main(*, db=None, stop=None, ready=None) -> None:
             try:
                 wm_map = listener.watermark
                 with groups_lock:
-                    watch_cids = [TARGET, *sorted(attached_groups)]
+                    watch_cids = [*targets, *sorted(attached_groups)]
                 for cid in watch_cids:
                     rows = db.get_messages(cid, limit=1)
                     if not rows:
@@ -2611,6 +2692,8 @@ def main(*, db=None, stop=None, ready=None) -> None:
         listener.stop()
         if TEST_TARGET:
             worker.join()
+            if managed:
+                sender.close()
             for cid in journal.pending_receipts():
                 if acknowledge_once(cid):
                     journal.mark_acknowledged(cid)

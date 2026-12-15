@@ -87,6 +87,7 @@ def make_http_server(
     host: str | None = None,
     port: int | None = None,
     test_peer: str = "",
+    allowed_peers: frozenset[str] | None = None,
 ) -> ThreadingHTTPServer:
     bind_host = host if host is not None else runtime.config.host
     bind_port = port if port is not None else runtime.config.port
@@ -219,18 +220,20 @@ def make_http_server(
                 self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
                 return
 
-            if test_peer:
+            if test_peer or allowed_peers is not None:
+                peer = body.get("conversationId")
                 allowed = parsed.path == "/wechat/agent/result" or (
                     parsed.path in ("/wechat/agent/events", "/wechat/agent/voice-policy")
-                    and body.get("conversationId") == test_peer
+                    and isinstance(peer, str) and bool(peer)
+                    and (peer == test_peer if test_peer else peer in allowed_peers)
                     and (
-                        (test_peer.endswith("@chatroom") and (
+                        (peer.endswith("@chatroom") and (
                             parsed.path.endswith("voice-policy")
                             or (body.get("isGroup") and body.get("senderId")
-                                and body.get("senderId") != test_peer)
+                                and body.get("senderId") != peer)
                         ))
-                        or (not test_peer.endswith("@chatroom") and not body.get("isGroup")
-                            and body.get("senderId", test_peer) == test_peer)
+                        or (not peer.endswith("@chatroom") and not body.get("isGroup")
+                            and body.get("senderId", peer) == peer)
                     )
                 )
                 if not allowed:

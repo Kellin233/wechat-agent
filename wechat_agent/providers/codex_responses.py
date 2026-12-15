@@ -312,6 +312,8 @@ class CodexResponsesProvider:
             raw_model=self._model,
         )
 
+    billing = None
+
     def chat(
         self,
         *,
@@ -338,12 +340,17 @@ class CodexResponsesProvider:
         if converted_tools:
             body["tools"] = converted_tools
 
-        access, account_id = self._get_credentials(force_refresh=False)
-        try:
-            return self._send_sse(self._build_headers(access, account_id, session_key), body, timeout_s)
-        except CodexAuthError:
-            access, account_id = self._get_credentials(force_refresh=True)
-            return self._send_sse(self._build_headers(access, account_id, session_key), body, timeout_s)
+        def send():
+            access, account_id = self._get_credentials(force_refresh=False)
+            try:
+                return self._send_sse(self._build_headers(access, account_id, session_key), body, timeout_s)
+            except CodexAuthError:
+                access, account_id = self._get_credentials(force_refresh=True)
+                return self._send_sse(self._build_headers(access, account_id, session_key), body, timeout_s)
+
+        if not self.billing:
+            return send()
+        return self.billing.unpriced(self._model, session_key, send)
 
     def close(self) -> None:
         self._client.close()

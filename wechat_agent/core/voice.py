@@ -12,8 +12,9 @@ from threading import Lock
 import httpx
 
 from wechat_agent.core.tools import ToolSpec
-from wechat_agent.memory.context import parse_persona_frontmatter
+from wechat_agent.core.voice_profile import EMOTIONS, infer_emotion, load_profile
 from wechat_agent.providers.dashscope_voice import DashScopeVoice, VoiceError
+from wechat_agent.providers.tls import client_verify
 from wechat_agent.types import OutboundItem, ToolResult
 
 
@@ -43,12 +44,33 @@ def voice_policy(ctx, args):
     return ToolResult(True, display_text=f"本会话语音{parts[0]}已设为{parts[1]}{suffix}")
 
 
+def explicit_voice(text):
+    """Only a direct request, never a quotation, opt-out or discussion of voice."""
+    text = text.split("[引用", 1)[0].strip()
+    if re.search(r"别|不要|不用|不想|不方便|不许|禁止|停止|只.{0,3}文字|转文字|怎么|为什么|发不了|没法|不能|他说|她说", text):
+        return False
+    return bool(re.search(
+        r"(?:^|[\s，。！!？?、：:])(?:请|麻烦|能不能|可以|能|你|快|再|也|就|给我|给大家|帮我)*"
+        r"(?:发(?:送)?(?:给我|给大家)?(?:一?[条个段句]|个)?语音|用语音(?:回复|回答|回|说|念|读|讲|打|告诉)|"
+        r"语音(?:回复|回答|说|回我)|朗读给我听)", text))
+
+
+def spoken_reply(text, persona):
+    if re.search(r"(?:发不了|不能发|没法发|无法发|不支持|不会发|没法用|无法使用|不能用).{0,8}语音", text):
+        return "可莉来啦，听得见我的声音吗？" if persona == "klee" else "我在呢，听得见我的声音吗？"
+    return text
+
+
 def request_voice(ctx, args):
     text = str(args.get("text") or "").strip()
     if not text or len(text) > 600 or re.search(r"https?://|\x60", text):
         return ToolResult(False, error="请改用文字回复。")
-    style = str(args.get("instruction") or "").strip()[:50]
-    return ToolResult(True, outbound_media=(OutboundItem("voice", text, media_file=style),),
+    style = str(args.get("emotion") or args.get("instruction") or "").strip()[:50]
+    items = [OutboundItem("voice", text, media_file=style)]
+    companion = args.get("companion")
+    if isinstance(companion, str) and companion.strip() and companion.strip() != text:
+        items.insert(0 if args.get("text_first") is True else 1, OutboundItem(text=companion.strip()))
+    return ToolResult(True, outbound_media=tuple(items),
                       llm_summary="本轮已选择语音回复。")
 
 
@@ -59,10 +81,12 @@ def register_voice_tools(registry):
         help_desc="管理当前会话的语音功能"))
     registry.register(ToolSpec(
         name="send_voice", handler=request_voice, expose_to_llm=True, skill_scoped=True,
-        description="将本轮最终回答作为一条口语化语音。单独调用，不能混发其他消息。",
+        description="发送一条语音，可附一条互补文字。每轮单独调用一次，按上下文决定顺序。",
         parameters_schema={"type": "object", "properties": {
             "text": {"type": "string", "description": "直接朗读的口语内容，不含表情、网址或格式标记"},
-            "instruction": {"type": "string", "description": "简短语气指令，如轻柔地安慰"},
+            "companion": {"type": "string", "description": "可选的补充文字，不重复语音内容"},
+            "text_first": {"type": "boolean", "description": "先发送补充文字时设为 true"},
+            "emotion": {"type": "string", "enum": list(EMOTIONS), "description": "本句说话情绪，按人设和上下文选择。安慰、认真用 neutral"},
         }, "required": ["text"], "additionalProperties": False}))
 
 
@@ -91,25 +115,9 @@ def wav_seconds(data):
         return src.getnframes() / src.getframerate()
 
 
-def persona_voice(config, persona):
-    fields = {}
-    for ext in (".md", ".txt"):
-        path = config.personas_dir / f"{persona}{ext}"
-        if path.is_file() and path.resolve().parent == config.personas_dir.resolve():
-            fields, _ = parse_persona_frontmatter(path.read_text("utf-8"))
-            break
-    try:
-        rate = float(fields.get("voice_rate") or 1)
-    except (ValueError, TypeError):
-        rate = 1.0
-    if not 0.5 <= rate <= 2:
-        rate = 1.0
-    style = "，".join(filter(None, (fields.get("voice_style"), fields.get("voice_pitch"))))
-    return fields.get("voice_id") or config.voice_id, style, rate
-
-
 class Speech:
-    def __init__(self, config, db):
+    def __init__(self, config, db, billing=None):
+        self.billing = billing
         self.config = config
         self.db = db
         self.locks = [Lock() for _ in range(32)]
@@ -122,6 +130,14 @@ class Speech:
             return False
         return bool(self.config.dashscope_api_key and
                     state(self.db, f"voice:{scope_id}:{feature}", default))
+
+    def offer(self, scope, text, voice_input):
+        chances = self.config.voice_chances
+        if chances is None or voice_input or re.search(r"语音|念给|读给|说给|朗读|听听.*声音", text):
+            return True
+        last = state(self.db, f"voice:last:{scope.scope_id}", 0)
+        chance = chances[int(scope.scope_type == "group")]
+        return time.time() - last >= 300 and uuid.uuid4().int % 100 < chance
 
     def transcribe(self, event, scope):
         """Return enriched event and optional direct response. Never store audio."""
@@ -155,8 +171,10 @@ class Speech:
                     seconds = wav_seconds(data)
                     if not 0 < seconds <= 65:
                         raise VoiceError("Invalid duration")
-                    with httpx.Client(timeout=35, trust_env=False) as client:
-                        text = DashScopeVoice(client, self.config.dashscope_api_key).transcribe(data)
+                    with httpx.Client(timeout=35, trust_env=False, verify=client_verify(trust_env=False)) as client:
+                        service = DashScopeVoice(client, self.config.dashscope_api_key)
+                        service.billing = self.billing
+                        text = service.transcribe(data)
                     if not text:
                         raise VoiceError("Empty transcript")
                     caption = f"[语音消息，{seconds:.1f}秒] {text}"
@@ -171,39 +189,31 @@ class Speech:
             caption = f"{event.text}\n[引用语音内容] {caption}"
         return replace(event, text=caption, voice_b64=""), None
 
-    def synthesize(self, item, persona):
-        voice, style, rate = persona_voice(self.config, persona)
-        instruction = "，".join(filter(None, (style, item.media_file)))[:50]
-        limit = self.config.voice_max_duration
-        parts = [item.text]
-        clips = []
-        with httpx.Client(timeout=35, trust_env=False) as client:
+    def synthesize(self, item, persona, scope_id="", *, limit=30):
+        profile = load_profile(self.config, persona)
+        mood = infer_emotion(item.media_file, item.text)
+        key = f"voice:mood:{scope_id}:{persona}"
+        previous = state(self.db, key, {}) if scope_id and not mood else {}
+        inherited = previous.get("emotion") if previous.get("until", 0) > time.time() else ""
+        with httpx.Client(timeout=35, trust_env=False, verify=client_verify(trust_env=False)) as client:
             service = DashScopeVoice(client, self.config.dashscope_api_key)
-            while parts:
-                text = parts.pop(0)
-                wav = service.synthesize(text, voice, instruction, rate=rate)
-                if wav_seconds(wav) <= limit:
-                    clips.append(wav)
-                    continue
-                if len(text) < 2 or len(parts) + len(clips) >= 3:
-                    raise VoiceError("Reply too long")
-                mid = len(text) // 2
-                cuts = [m.end() for m in re.finditer(r"[，。？！；,\s]", text[:-1])]
-                pos = min(cuts, key=lambda n: abs(n - mid), default=mid)
-                parts[:0] = [text[:pos], text[pos:]]
+            service.billing = self.billing
+            wav = profile.render(service, item.text, mood or inherited)
+        if wav_seconds(wav) > min(30, limit, self.config.voice_max_duration):
+            raise VoiceError("Reply too long")
+        if scope_id and mood:
+            save(self.db, key, {"emotion": mood, "until": time.time() + 300})
+        if scope_id and self.config.voice_chances is not None:
+            save(self.db, f"voice:last:{scope_id}", time.time())
         root = self.config.media_dir
         root.mkdir(parents=True, exist_ok=True)
-        names = []
+        name = f"voice_{uuid.uuid4().hex}.wav"
         try:
-            for clip in clips:
-                name = f"voice_{uuid.uuid4().hex}.wav"
-                names.append(name)
-                (root / name).write_bytes(clip)
+            (root / name).write_bytes(wav)
         except OSError:
-            for name in names:
-                (root / name).unlink(missing_ok=True)
+            (root / name).unlink(missing_ok=True)
             raise
-        return OutboundItem("voice", item.text, "/wechat/agent/media/" + names[0], json.dumps(names))
+        return OutboundItem("voice", item.text, "/wechat/agent/media/" + name, json.dumps([name]))
 
     def cleanup(self, manifest):
         try:

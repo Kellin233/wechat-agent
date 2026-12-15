@@ -37,6 +37,10 @@ class AgentConfig:
     port: int = 8787
     agent_token: str = ""
     admin_user_id: str = ""
+    budget_daily: str = "5"
+    budget_monthly: str = "50"
+    group_budgets: str = "{}"
+    budget_holidays: str = ""
 
     data_dir: Path = Path("./data")
     personas_dir: Path = Path("./personas")
@@ -104,6 +108,9 @@ class AgentConfig:
     voice_group_all: bool = False
     voice_max_duration: int = 30
     voice_id: str = "longanyang"
+    voice_profiles: dict = field(default_factory=dict, compare=False)
+    voice_chances: tuple[int, int] | None = None
+    managed_console: bool = False
 
     @property
     def db_path(self) -> Path:
@@ -160,6 +167,10 @@ class AgentConfig:
             host=os.getenv("AGENT_HOST", "127.0.0.1").strip(),
             port=int(os.getenv("AGENT_PORT", "8787")),
             agent_token=os.getenv("WECHAT_AGENT_TOKEN", "").strip(),
+            budget_daily=os.getenv("AGENT_BUDGET_DAILY", "5"),
+            budget_monthly=os.getenv("AGENT_BUDGET_MONTHLY", "50"),
+            group_budgets=os.getenv("AGENT_GROUP_BUDGETS", "{}"),
+            budget_holidays=os.getenv("AGENT_BUDGET_HOLIDAYS", ""),
             admin_user_id=os.getenv("WECHAT_ADMIN_ID", "").strip(),
             data_dir=Path(os.getenv("AGENT_DATA_DIR", "./data")).expanduser(),
             personas_dir=Path(os.getenv("AGENT_PERSONAS_DIR", "./personas")).expanduser(),

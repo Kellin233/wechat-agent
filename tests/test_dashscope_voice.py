@@ -40,6 +40,7 @@ def test_voice_round_trip(style):
     with httpx.Client(transport=httpx.MockTransport(handle)) as client:
         voice = DashScopeVoice(client, "dummy")
         assert voice.transcribe(voice.synthesize("你好", instruction=style)) == "你好"
+        assert voice.style_dropped == bool(style)
         assert requests == ([style, None] if style else [None])
 
 
@@ -58,6 +59,9 @@ def test_enroll_authorized_sample():
         body = json.loads(request.content)
         assert body["model"] == "voice-enrollment"
         params = body["input"]
+        if params["action"] == "delete_voice":
+            assert params["voice_id"] == "test-id"
+            return httpx.Response(200, json={"output": {}})
         if params["action"] == "create_voice":
             assert params["target_model"] == "cosyvoice-v3-flash"
             assert params["audio"].startswith("data:audio/wav;base64,")
@@ -72,3 +76,4 @@ def test_enroll_authorized_sample():
     with httpx.Client(transport=httpx.MockTransport(handle)) as client:
         service = DashScopeVoice(client, "dummy")
         assert service.voice_status(service.enroll(buf.getvalue())) == "OK"
+        service.delete_voice("test-id")

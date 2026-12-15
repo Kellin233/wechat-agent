@@ -8,6 +8,7 @@ version = "2.0.0a1"
 description = "Lightweight self-hosted personal & group WeChat AI Agent with Scope-isolated memory and native Tool Calling."
 requires-python = ">=3.10"
 dependencies = [
+    "certifi",
     "httpx>=0.27.0",
 ]
 

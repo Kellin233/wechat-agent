@@ -97,7 +97,11 @@ def temporary_input(device_id, roles, read, write):
             except Exception:
                 failed.append(str(role))
         if failed:
-            raise RuntimeError(f"请手动检查默认麦克风，恢复失败 {failed}")
+            raise RecordingUnresolved(f"请手动检查默认麦克风，恢复失败 {failed}")
+
+
+class RecordingUnresolved(RuntimeError):
+    """Further desktop input is unsafe until the recorder is checked."""
 
 
 def record_once(desktop, play):
@@ -105,26 +109,30 @@ def record_once(desktop, play):
     before = desktop.voice_ids()
     desktop.prepare_button()
     desktop.check_target()
-    desktop.start_recording()
     try:
-        play()
-        desktop.check_target()
-        send = desktop.button({"发送语音"})
-        desktop.check_target()
-    except BaseException as error:
+        desktop.start_recording()
         try:
+            play()
+            desktop.check_target()
+            desktop.check_active()
+            send = desktop.button({"发送语音"})
+            desktop.check_target()
+            desktop.check_active()
+        except BaseException:
             desktop.cancel()
-        except Exception as cancel_error:
-            raise RuntimeError(f"无法自动取消，请检查微信录音状态。{cancel_error}") from error
-        raise
-    # A click can succeed even when the UIA call raises. Never retry it.
-    desktop.submitted = True
-    send.Click(simulateMove=False)
-    for _ in range(12):
-        if desktop.voice_ids() - before:
-            return
-        time.sleep(0.25)
-    raise RuntimeError("未检测到新增语音气泡，发送结果未知，请勿自动重试")
+            raise
+        desktop.submitted = True
+        send.Click(simulateMove=False)
+        for _ in range(12):
+            if desktop.voice_ids() - before:
+                return
+            time.sleep(0.25)
+        raise RuntimeError("未检测到新增语音气泡，发送结果未知，请勿自动重试")
+    finally:
+        try:
+            desktop.finish_recording()
+        except Exception as exc:
+            raise RecordingUnresolved("无法确认录音已关闭，请检查微信录音状态") from exc
 
 
 class VoiceChat:
@@ -134,6 +142,7 @@ class VoiceChat:
         self.ui = ui
         self.target = target
         self.submitted = False
+        self.stop = None
         self.window = self.ui._win
         self.check_target()
         self.messages = self.ui._message_list()
@@ -152,7 +161,7 @@ class VoiceChat:
             if re.fullmatch(r'语音\d+"秒', row.Name) or "Voice" in row.ClassName
         }
 
-    def button(self, names):
+    def buttons(self, names):
         area = self.messages.BoundingRectangle
         matches = []
         for control, _ in self.auto.WalkControl(self.window):
@@ -162,6 +171,10 @@ class VoiceChat:
             if (control.IsEnabled and not control.IsOffscreen and rect.top >= area.bottom
                     and area.left <= rect.left < rect.right <= area.right):
                 matches.append(control)
+        return matches
+
+    def button(self, names):
+        matches = self.buttons(names)
         if len(matches) != 1:
             raise RuntimeError(f"输入区 {names} 匹配到 {len(matches)} 个按钮，停止操作")
         return matches[0]
@@ -169,12 +182,53 @@ class VoiceChat:
     def prepare_button(self):
         self.entry = self.button({"发语音"})
 
+    def check_active(self):
+        if self.stop is not None and self.stop.is_set():
+            raise RuntimeError("录音已停止")
+
     def start_recording(self):
-        self.entry.Click(simulateMove=False)
+        self.cancel_id = None
+        self.cancel_clicked = False
+        if self.buttons({"取消", "发送语音"}):
+            raise RecordingUnresolved("微信已有录音，请先检查微信")
+        self.check_target()
+        self.check_active()
+        click_error = None
+        try:
+            self.entry.Click(simulateMove=False)
+        except Exception as exc:
+            click_error = exc
+        for _ in range(10):
+            self.check_target()
+            buttons = self.buttons({"取消"})
+            if len(buttons) == 1:
+                self.cancel_id = tuple(buttons[0].GetRuntimeId())
+                if click_error:
+                    raise click_error
+                return
+            time.sleep(.05)
+        raise RuntimeError("未确认录音控件")
 
     def cancel(self):
         self.check_target()
-        self.button({"取消"}).Click(simulateMove=False)
+        button = self.button({"取消"})
+        if not self.cancel_id or tuple(button.GetRuntimeId()) != self.cancel_id or self.cancel_clicked:
+            raise RecordingUnresolved("无法确认录音归属")
+        self.check_target()
+        self.cancel_clicked = True
+        button.Click(simulateMove=False)
+
+    def finish_recording(self):
+        for attempt in range(8):
+            self.check_target()
+            controls = self.buttons({"发语音", "发送语音", "取消"})
+            names = [b.Name.strip() for b in controls]
+            if names == ["发语音"]:
+                return
+            if attempt == 2 and "取消" in names and not self.cancel_clicked:
+                self.cancel()
+            time.sleep(.1)
+        raise RecordingUnresolved("录音浮窗未关闭")
 
 
 def send_clips(desktop, clips):
@@ -221,7 +275,15 @@ def _send_clips(desktop, clips):
                     if sessions[0].State != 1 or len(active_sessions(manager)) != 1:
                         raise RuntimeError("录音会话变化")
                     sd.play(np.column_stack((audio, audio)), rate, device=speaker["index"],
-                            blocking=True)
+                            blocking=False)
+                    try:
+                        while sd.get_stream().active:
+                            if getattr(desktop, "stop", None) is not None and desktop.stop.is_set():
+                                raise RuntimeError("录音已停止")
+                            time.sleep(.05)
+                        sd.wait()
+                    finally:
+                        sd.stop()
                     time.sleep(0.15)
                     if sessions[0].State != 1 or len(active_sessions(manager)) != 1:
                         raise RuntimeError("录音中断")

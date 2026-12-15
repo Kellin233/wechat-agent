@@ -348,8 +348,8 @@ class AgentLoop:
                 }
                 working_messages.append(tool_msg)
                 turn_messages.append(tool_msg)
-            if collected_media and collected_media[0].kind == "voice":
-                final_text = collected_media[0].text
+            if any(item.kind == "voice" for item in collected_media):
+                final_text = "\n".join(item.text for item in collected_media)
                 turn_messages.append({"role": "assistant", "content": final_text})
                 break
         else:

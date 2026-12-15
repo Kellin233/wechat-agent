@@ -42,6 +42,10 @@ def config():
                       WECHAT_AGENT_TOKEN=token, WECHAT_BRIDGE_URL=URL, AGENT_DATA_DIR=str(DATA),
                       NO_PROXY="127.0.0.1,localhost,api.deepseek.com", WECHAT_FORWARD_ENABLED="0")
     return peer, AgentConfig(
+        budget_daily=os.getenv("AGENT_BUDGET_DAILY", "5"),
+        budget_monthly=os.getenv("AGENT_BUDGET_MONTHLY", "50"),
+        group_budgets=os.getenv("AGENT_GROUP_BUDGETS", "{}"),
+        budget_holidays=os.getenv("AGENT_BUDGET_HOLIDAYS", ""),
         data_dir=DATA, personas_dir=ROOT / "personas", skills_dir=ROOT / "skills",
         agent_token=token, admin_user_id="", provider="openai_compat",
         openai_base_url="https://api.deepseek.com/v1", openai_model="deepseek-flash",
@@ -104,7 +108,7 @@ def serve():
                 raise ValueError("Test group unavailable or ambiguous")
             peer = rooms[0]
             os.environ.update(WECHAT_TEST_GROUP=group, WECHAT_VOICE_TEST_PEER=peer, WECHAT_TARGET=peer)
-            cfg = replace(cfg, default_persona="klee", voice_id="longhuhu_v3",
+            cfg = replace(cfg, default_persona="klee",
                           group_cooldown_s=0, group_prompt_dedup_window_s=0,
                           output_dedup_window_s=0, data_dir=DATA / "group")
             cfg.data_dir.mkdir(exist_ok=True)
