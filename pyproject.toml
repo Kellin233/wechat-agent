@@ -30,3 +30,4 @@ include = ["wechat_agent*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
