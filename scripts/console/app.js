@@ -31,7 +31,19 @@ async function api(action,args={}){
  const data=await r.json();if(!r.ok)throw Error(data.error||'请求失败');return data;
 }
 async function load(){
- const d=await api('load'); cfg=d.settings;info=d.summary;clones=d.clones;dirty=false;
+ const d=await api('load');
+ if(d.videoOnly){
+  videoOnly=true;
+  document.body.classList.add('video-only');
+  document.title='微信 Agent · 视频设置';
+  $('#crumb').textContent='微信 Agent · 服务端控制台';
+  $('h1').textContent='视频设置';
+  $('#status').replaceWith($('#exit'));
+  $('aside').remove();
+  page.innerHTML=videoBox;
+  return videoSettings();
+ }
+ cfg=d.settings;info=d.summary;clones=d.clones;dirty=false;
  people=d.people||{};library=d.library||{};
  for(const [key,person] of Object.entries(people))names[key]=person.name;
  if(!cfg.profiles[selected])selected=cfg.profiles.klee?'klee':Object.keys(cfg.profiles)[0];
@@ -41,13 +53,14 @@ function header(){
  $('#status').innerHTML='<i></i>'+states[info.state];$('#status').className='badge '+(info.state==='running'?'on':'');
  const warning=info.activity?.desktop;
  if(warning?.includes('请检查')){$('#notice').textContent=warning;$('#notice').hidden=false;$('#save').hidden=!dirty;return}
- $('#save').hidden=!dirty;$('#notice').textContent=info.error||(!idle()&&[1,2,4,6].includes(tab)?'配置修改需暂停自动回复后保存。':'');$('#notice').hidden=!$('#notice').textContent;
+ $('#save').hidden=!dirty;$('#notice').textContent=info.error||(!idle()&&tab===6?'视频设置可直接应用，修改其他配置需先暂停自动回复。':!idle()&&[1,2,4].includes(tab)?'配置修改需暂停自动回复后保存。':'');$('#notice').hidden=!$('#notice').textContent;
 }
 function render(){
  header();$('h1').textContent=tabs[tab];
  $('nav').innerHTML=tabs.map((s,i)=>'<button data-act="tab'+i+'" class="'+(i===tab?'active':'')+'"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="'+icons[i]+'"/></svg>'+s+'</button>').join('');
  page.innerHTML=[overview,peers,voices,simulate,costs,logs,settings,permissions][tab]();
  if(tab===0||tab===5)page.insertAdjacentHTML(tab===0?'beforeend':'afterbegin',activity());
+ if(tab===6)videoSettings().catch(e=>toast(e.message));
  if(tab===7)refreshPermissions().catch(e=>toast(e.message));
  if(tab===4)report().catch(e=>toast(e.message));
  if(tab===5)refreshRecords().catch(e=>toast(e.message));
@@ -187,8 +200,50 @@ async function refreshPermissions(refresh=false){
  $('#grantList').innerHTML=(idle()&&Object.keys(members).length?'<div class="fields"><label>群成员<select id="permUser">'+optionsHtml(members)+'</select></label><label>权限<select id="permCap">'+optionsHtml(d.caps)+'</select></label></div>'+row(btn('grantMember','授予权限','primary')):'')+
  (grants.map((g,i)=>between('<span>'+esc(members[g.user_id]||g.user_id)+' · '+esc(d.caps[g.capability]||g.capability)+'</span>',idle()?btn('revokeGrant'+i,'收回','danger'):'')).join('')||'<p>暂无授权</p>')
 }
+let videoOnly=false;
+const videoBox='<div id="videoSettings" class="card stack">正在读取视频设置…</div>';
+async function videoSettings(action='read'){
+ const box=$('#videoSettings');
+ if(!box||box.getAttribute('aria-busy')==='true')return;
+ const args={};
+ if(action==='save'){
+  const limits={};
+  for(const input of box.querySelectorAll('input')){
+   if(!input.reportValidity())return;
+   const key=input.dataset.video;
+   limits[key]=(limits[key]||0)+input.valueAsNumber*Number(input.dataset.factor);
+  }
+  if(limits.bilibili_video_max_duration_s>1800||limits.video_max_duration_s>3600)
+   throw Error('B 站最长可设 30 分钟，X 和小红书最长可设 60 分钟');
+  args.limits=limits;
+ }
+ if(action==='reset'){
+  if(!await ask('恢复视频默认值？','所有群的新链接将重新使用服务启动时的环境配置。'))return;
+  args.reset=true;
+ }
+ box.setAttribute('aria-busy','true');
+ try{
+  const {limits,overridden}=await api('video',args);
+  const input=(key,name,value,min,max,factor=1)=>'<label>'+name+'<input required type="number" data-video="'+key+'" data-factor="'+factor+'" min="'+min+'" max="'+max+'" step="1" value="'+esc(value)+'"></label>';
+  const duration=(key,name,max)=>'<div class="stack compact"><h3>'+name+' <small>最多 '+max+' 分钟</small></h3><div class="fields">'+
+   input(key,name+' · 分',Math.floor(limits[key]/60),0,max,60)+input(key,name+' · 秒',limits[key]%60,0,59)+'</div></div>';
+  box.innerHTML=between('<h2>链接卡片视频</h2>',chip(overridden?'控制台设置':'环境默认值'))+
+   '<p>对所有群的新链接生效，无需暂停自动回复。已生成的卡片不会重发。</p>'+
+   '<div class="fields">'+duration('bilibili_video_max_duration_s','B 站',30)+duration('video_max_duration_s','X 和小红书',60)+'</div>'+
+   '<small>填 0 分 0 秒可取消该平台的时长限制。超过时长或大小上限时，卡片保留原链接和可用预览。</small>'+
+   '<div class="cards">'+input('max_video_mb','下载上限（MB）',limits.max_video_mb,0,200)+
+   input('video_target_mb','压缩目标（MB）',limits.video_target_mb,0,100)+
+   input('video_send_max_mb','发送上限（MB）',limits.video_send_max_mb,1,200)+'</div>'+
+   '<small>下载上限 0–200 MB，填 0 关闭视频下载。压缩目标 0–100 MB，填 0 跳过压缩。发送上限 1–200 MB，始终限制单个成品。</small>'+
+   row(btn('applyVideo','应用视频设置','primary')+btn('readVideo','重新读取')+btn('resetVideo','恢复视频默认值'));
+  if(action!=='read')toast('视频设置已生效');
+ }catch(e){
+  if(!box.querySelector('input'))box.innerHTML='<p>无法读取视频设置</p>'+row(btn('readVideo','重试'));
+  throw e;
+ }finally{box.removeAttribute('aria-busy')}
+}
 function settings(){
- return card('<h2>模型服务</h2>'+select('对话模型','model',cfg.model,{'deepseek-flash':'DeepSeek Flash','deepseek-v4-pro':'DeepSeek V4 Pro',environment:'沿用原版 .env（含规划模型）'})+
+ return videoBox+card('<h2>模型服务</h2>'+select('对话模型','model',cfg.model,{'deepseek-flash':'DeepSeek Flash','deepseek-v4-pro':'DeepSeek V4 Pro',environment:'沿用原版 .env（含规划模型）'})+
  check('启用语音收发（同时受环境配置和会话开关限制）','voiceEnabled',cfg.voiceEnabled!==false)+'<div>'+line('语音识别','Qwen3 ASR Flash')+line('语音合成','CosyVoice V3 Flash')+'</div><small>密钥由本机 .env 提供，不会发送到浏览器。点击重新加载可读取本地配置。</small>'+
  '<div class="fields">'+field('私聊主动语音概率（%）','dm',cfg.dm,'type="number" min="0" max="100"')+field('群聊主动语音概率（%）','group',cfg.group,'type="number" min="0" max="100"')+'</div>')+
  card('<h2>启动与外观</h2>'+check('登录 Windows 后启动本机控制台','autostart',cfg.autostart)+check('登录后同时启动白名单自动回复','autoReply',cfg.autoReply)+check('深色模式','dark',document.body.classList.contains('dark'))+row(btn('reload','重新加载')+btn('export','导出设置')+btn('import','导入设置')+'<input type="file" accept=".json" hidden id="importfile">')+'<small>导出仅包含人设音色、模型、语音概率和全局预算，不含好友、群聊、密钥和聊天内容。</small>');
@@ -212,6 +267,10 @@ function showAudio(d,el){
  el.insertAdjacentHTML('beforeend','<small>'+esc(voiceLabel(d.voice))+(d.dropped?' · 指令未生效':'')+(d.cost!=null?' · 费用 '+money(d.cost):'')+'</small>');
 }
 async function act(id){
+ if(id==='applyVideo')return videoSettings('save');
+ if(id==='readVideo')return videoSettings();
+ if(id==='resetVideo')return videoSettings('reset');
+ if(videoOnly&&id==='exit'){await api('exit');$('#exit').hidden=true;page.textContent='已退出控制台，自动回复不受影响。';return}
  if(id==='refreshRoster'||id==='refreshGrants')return refreshPermissions(id==='refreshRoster');
  if(id==='findAdmin'){
   if(dirty)throw Error('请先保存设置');
@@ -349,7 +408,7 @@ async function poll(){
  }
  catch(e){$('#status').textContent='未连接';$('#notice').hidden=false;$('#notice').textContent=e.message}finally{loading=false}
 }
-load().catch(e=>{page.textContent=e.message;$('#status').textContent='未连接'});
+load().catch(e=>{if(videoOnly)toast(e.message);else{page.textContent=e.message;$('#status').textContent='未连接'}});
 setInterval(poll,5000);
 setInterval(()=>{if(info?.state==='running'&&(tab===0||tab===5))poll()},750);
 setInterval(()=>{if(['starting','pausing','stopping'].includes(info?.state))poll()},350);

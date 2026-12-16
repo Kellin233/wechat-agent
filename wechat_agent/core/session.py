@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from wechat_agent.config import AgentConfig
+from wechat_agent.core.video_limits import read_video_limits
 from wechat_agent.billing import Billing, BudgetExceeded
 from wechat_agent.providers.openai_compat import OpenAICompatProvider
 from wechat_agent.providers.codex_responses import CodexResponsesProvider
@@ -1320,15 +1321,18 @@ class SessionRuntime:
     ) -> ProcessOutcome:
         """Fetch/parse/compress an auto-URL link and enqueue outbound reply (safe off the scope lock)."""
         try:
+            with self.db.read() as conn:
+                limits, _ = read_video_limits(conn, self.config)
             summary_text, media_items, share_rec = build_auto_url_reply(
                 provider=self.provider,
                 url=auto_url,
                 media_dir=self.config.media_dir,
                 fallback_text=clean_text,
-                max_video_bytes=max(0, int(self.config.max_video_mb)) * 1024 * 1024,
-                video_target_bytes=max(0, int(self.config.video_target_mb)) * 1024 * 1024,
-                max_video_duration_s=max(0, int(self.config.video_max_duration_s)),
-                bilibili_max_duration_s=max(0, int(self.config.bilibili_video_max_duration_s)),
+                max_video_bytes=limits.max_video_mb * 1024 * 1024,
+                video_target_bytes=limits.video_target_mb * 1024 * 1024,
+                video_send_max_bytes=limits.video_send_max_mb * 1024 * 1024,
+                max_video_duration_s=limits.video_max_duration_s,
+                bilibili_max_duration_s=limits.bilibili_video_max_duration_s,
                 cache_ttl_s=max(0.0, float(self.config.url_cache_ttl_s)),
                 db=self.db,
                 scope_id=scope.scope_id,

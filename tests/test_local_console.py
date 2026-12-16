@@ -434,6 +434,19 @@ def test_console_browser(panel, monkeypatch, tmp_path):
         page.locator(".outgoing").filter(has_text="大号 · 可莉").filter(has_text="我听到了").wait_for()
         assert page.locator("#messages b").count() == 0
         click("系统设置")
+        page.get_by_label("B 站 · 分").fill("15")
+        page.get_by_label("B 站 · 秒").fill("7")
+        page.get_by_label("发送上限（MB）").fill("50")
+        click("应用视频设置")
+        visible("控制台设置")
+        assert not page.locator("#save").is_visible()
+        click("运行概览")
+        click("系统设置")
+        assert page.get_by_label("B 站 · 秒").input_value() == "7"
+        assert page.get_by_label("发送上限（MB）").input_value() == "50"
+        click("恢复视频默认值")
+        click("确认")
+        visible("环境默认值")
         page.locator('[data-path="dark"]').check()
         assert page.locator("body").get_attribute("class") == "dark"
         with page.expect_download() as download:
@@ -592,3 +605,43 @@ def test_voice_off_keeps_text(panel):
     panel.cfg = cfg
     result = panel.simulate(dict(persona="klee", text="发条语音"))
     assert result["items"] == [{"kind": "text", "text": "独立测试回复"}]
+
+
+def test_live_video_settings_are_atomic_and_isolated(panel, monkeypatch):
+    monkeypatch.setattr(panel, "process", Mock())
+    monkeypatch.setattr(panel, "refresh", Mock())
+    restricted = ui.VideoPanel(panel.cfg)
+    defaults = panel.dispatch("video", {})
+    assert not defaults["overridden"]
+    new = {**defaults["limits"], "bilibili_video_max_duration_s": 1379, "video_max_duration_s": 0}
+    expected = {"overridden": True, "limits": new}
+    assert panel.dispatch("video", {"limits": new}) == expected
+    assert restricted.dispatch("video", {}) == expected
+    assert restricted.dispatch("load", {}) == {"videoOnly": True}
+    for action in ("history", "start", "save", "permissions", "report"):
+        with pytest.raises(ValueError):
+            restricted.dispatch(action, {})
+    for bad in [{}, {**new, "agent_token": "bad"}, {**new, "video_target_mb": -1},
+                {**new, "max_video_mb": True}, {**new, "video_send_max_mb": 201},
+                {**new, "video_max_duration_s": "3"}, {**new, "bilibili_video_max_duration_s": 1801}]:
+        with pytest.raises(ValueError):
+            panel.dispatch("video", {"limits": bad})
+    with pytest.raises(ValueError):
+        panel.dispatch("video", {"reset": 1})
+    assert panel.dispatch("video", {}) == expected
+    assert restricted.dispatch("video", {"reset": True}) == defaults
+
+
+def test_video_panel_http_is_restricted(panel, monkeypatch):
+    with local_http(ui.VideoPanel(panel.cfg), monkeypatch) as url, httpx.Client(base_url=url, trust_env=False) as c:
+        assert c.post("/api/video", json={}).status_code == 403
+        c.headers["Authorization"] = "Bearer test-only"
+        assert c.post("/api/video", headers={"Origin": "https://example.org"}, json={}).status_code == 403
+        assert c.post("/api/load", json={}).json() == {"videoOnly": True}
+        assert c.post("/api/state", json={}).status_code == 400
+        assert c.post("/api/start", json={}).status_code == 400
+        limits = c.post("/api/video", json={}).json()["limits"]
+        limits["video_max_duration_s"] = 3600
+        assert c.post("/api/video", json={"limits": limits}).json()["limits"] == limits
+        assert c.post("/api/exit", json={}).status_code == 200
+        assert panel.dispatch("video", {})["limits"] == limits

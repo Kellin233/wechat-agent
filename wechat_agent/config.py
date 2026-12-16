@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+DEFAULT_VIDEO_SEND_MAX_MB = 24
+
 
 def _load_dotenv(env_path: Path) -> None:
     if not env_path.is_file():
@@ -97,6 +99,7 @@ class AgentConfig:
     link_merge_forward_staging_chat: str = ""
     max_video_mb: int = 100
     video_target_mb: int = 14
+    video_send_max_mb: int = DEFAULT_VIDEO_SEND_MAX_MB
     video_max_duration_s: int = 480
     bilibili_video_max_duration_s: int = 300
     auto_url_async: bool = False
@@ -204,6 +207,9 @@ class AgentConfig:
             ).strip(),
             max_video_mb=max(0, min(200, int(os.getenv("AGENT_MAX_VIDEO_MB", "100")))),
             video_target_mb=max(0, min(100, int(os.getenv("AGENT_VIDEO_TARGET_MB", "14")))),
+            video_send_max_mb=max(
+                1, min(200, int(os.getenv("AGENT_VIDEO_SEND_MAX_MB", str(DEFAULT_VIDEO_SEND_MAX_MB))))
+            ),
             video_max_duration_s=max(0, min(3600, int(os.getenv("AGENT_VIDEO_MAX_DURATION_S", "480")))),
             bilibili_video_max_duration_s=max(
                 0, min(1800, int(os.getenv("AGENT_BILIBILI_VIDEO_MAX_DURATION_S", "300")))

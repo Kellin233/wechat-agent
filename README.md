@@ -83,6 +83,24 @@ wechat-agent-cli --scene group --group-name 测试群
 wechat-agent-server
 ```
 
+#### 群聊链接卡片的视频时长和大小
+
+在「系统设置 → 链接卡片视频」中按分、秒设置时长，点击「应用视频设置」。该服务下所有群从下一条新链接起使用新值，无需暂停或重启。已开始处理的任务和同群链接去重窗口不变。设置随 `agent.db` 保存，重启仍有效。「恢复视频默认值」会清除控制台覆盖，重新使用服务启动时读取的环境配置。
+
+Windows 本机控制台管理本机数据库。若机器人独立部署，可在运行服务的项目目录用同一环境执行 `python scripts/local_console.py --video-only`，只管理该服务的视频设置，不启动微信或迁移数据库。远程使用时可通过 SSH 将本机 `127.0.0.1:8791` 转发到服务端同一地址和端口，追加 `--no-open`，保持标准输入开启。启动时输出的临时会话链接含访问令牌，仅供本人打开，不要转发或记录。退出该页面的控制台不会停止机器人。
+
+自动卡片按单个视频计算。服务端 `.env` 提供以下默认值，修改文件后需重启服务。
+
+| 配置 | 默认值 | 作用 |
+|---|---:|---|
+| `AGENT_MAX_VIDEO_MB` | 100 | 原视频下载上限，最大 200，设为 0 关闭视频下载 |
+| `AGENT_VIDEO_TARGET_MB` | 14 | FFmpeg 压缩目标，最大 100，设为 0 跳过压缩 |
+| `AGENT_VIDEO_SEND_MAX_MB` | 24 | 机器人允许附带的单个成品上限，范围 1 到 200，跳过压缩时仍生效 |
+| `AGENT_VIDEO_MAX_DURATION_S` | 480 | X 和小红书视频时长上限，最多 3600 秒，设为 0 不限时长 |
+| `AGENT_BILIBILI_VIDEO_MAX_DURATION_S` | 300 | B 站视频时长上限，最多 1800 秒，设为 0 不限时长 |
+
+例如将前三项分别设为 200、30、50，可以下载最多 200 MB 的源视频，尝试压缩到 30 MB，成品超过 50 MB 时保留链接和可用预览。非零压缩目标高于发送上限时，按发送上限压缩。这里的 MB 按 1,048,576 字节计算。微信客户端仍可能因上传耗时等原因无法完成合并转发。
+
 ### 4. 连接 Windows 微信客户端
 
 参见 [adapters/windows_wechat/README.md](adapters/windows_wechat/README.md)，配置 `WECHAT_BRIDGE_URL`、`WECHAT_AGENT_TOKEN`、`WECHAT_TARGET` 后启动 `adapter.py` 即可自动同步群列表并收发消息。

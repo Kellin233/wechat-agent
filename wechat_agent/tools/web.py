@@ -25,6 +25,7 @@ from typing import Any
 
 import httpx
 
+from wechat_agent.config import DEFAULT_VIDEO_SEND_MAX_MB
 from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
 from wechat_agent.providers.base import LLMProvider
 from wechat_agent.storage.db import Database
@@ -32,6 +33,7 @@ from wechat_agent.types import OutboundItem, ToolResult
 
 URL_RE = re.compile(r"https?://[^\s<>'\"）)】，。！？]+", re.IGNORECASE)
 MAX_REDIRECTS = 5
+_DEFAULT_VIDEO_SEND_BYTES = DEFAULT_VIDEO_SEND_MAX_MB * 1024 * 1024
 _UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
@@ -755,13 +757,17 @@ def _extract_video_keyframes_grid(
         return fallback
 
 
+def _video_send_limit_note(limit_bytes: int) -> str:
+    return f"🎬 视频超过卡片发送上限 {limit_bytes / (1024 * 1024):g}MB，可打开原链接观看"
+
+
 def _prepare_video_for_delivery(
     vp: Path,
     media_dir: Path,
     *,
     target_bytes: int = 14 * 1024 * 1024,
     max_duration_s: int = 480,
-    hard_max_bytes: int = 24 * 1024 * 1024,
+    hard_max_bytes: int = _DEFAULT_VIDEO_SEND_BYTES,
 ) -> tuple[Path | None, int, int, Path | None, str, float]:
     """Extract keyframes for Vision, enforce duration/size limits, and compress for fast WeChat CDN upload.
 
@@ -773,7 +779,9 @@ def _prepare_video_for_delivery(
     duration, _, _, _ = _probe_video_meta(vp)
     keyframe_sheet = _extract_video_keyframes_grid(vp, media_dir, duration=duration)
 
-    if target_bytes > 0 and orig_size > target_bytes and max_duration_s > 0 and duration > max_duration_s:
+    if hard_max_bytes > 0:
+        target_bytes = min(target_bytes, hard_max_bytes)
+    if max_duration_s > 0 and duration > max_duration_s:
         try:
             vp.unlink(missing_ok=True)
         except OSError:
@@ -781,7 +789,7 @@ def _prepare_video_for_delivery(
         return None, orig_size, 0, keyframe_sheet, "too_long", duration
 
     final_path, orig_b, final_b = _compress_video_for_wechat(vp, target_bytes=target_bytes)
-    if hard_max_bytes > 0 and final_b > hard_max_bytes and target_bytes > 0 and final_b > target_bytes:
+    if hard_max_bytes > 0 and final_b > hard_max_bytes:
         try:
             final_path.unlink(missing_ok=True)
         except OSError:
@@ -1195,6 +1203,7 @@ def parse_xiaohongshu_rich(
     *,
     max_video_bytes: int = 100 * 1024 * 1024,
     video_target_bytes: int = 14 * 1024 * 1024,
+    video_send_max_bytes: int = _DEFAULT_VIDEO_SEND_BYTES,
     max_video_duration_s: int = 480,
 ) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None:
     """Parse Xiaohongshu / Rednote post into Mode A original text + individual original images."""
@@ -1301,6 +1310,7 @@ def parse_xiaohongshu_rich(
                         vp,
                         media_dir,
                         target_bytes=video_target_bytes,
+                        hard_max_bytes=video_send_max_bytes,
                         max_duration_s=max_video_duration_s,
                     )
                     if prep_status == "too_long":
@@ -1310,13 +1320,13 @@ def parse_xiaohongshu_rich(
                             + ("已生成关键帧预览并保留直链" if keyframe_sheet else "已发封面与直链")
                         )
                     elif prep_status == "too_large_after_compress":
-                        video_note = "🎬 视频体积过大无法压入微信上限，已发预览图与直链"
+                        video_note = _video_send_limit_note(video_send_max_bytes)
                     break
                 last_err = verr
             if video_path is None and not video_note:
                 mb_lim = max(1, max_video_bytes // (1024 * 1024))
                 if last_err == "too_large":
-                    video_note = f"🎬 视频超过 {mb_lim}MB 上限，暂未附带原视频，可点上方直链观看"
+                    video_note = f"🎬 视频超过 {mb_lim}MB 下载上限，暂未附带原视频，可点上方直链观看"
                 else:
                     video_note = "🎬 视频下载受限，已保留直链"
 
@@ -1393,6 +1403,7 @@ def parse_bilibili_rich(
     *,
     max_video_bytes: int = 100 * 1024 * 1024,
     video_target_bytes: int = 14 * 1024 * 1024,
+    video_send_max_bytes: int = _DEFAULT_VIDEO_SEND_BYTES,
     max_duration_s: int = 300,
 ) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None:
     """Parse Bilibili video link (bilibili.com / b23.tv) into metadata + short MP4 video (or cover image)."""
@@ -1454,7 +1465,7 @@ def parse_bilibili_rich(
                     continue
                 vsize = int(durl[0].get("size") or 0)
                 if vsize > max_video_bytes:
-                    video_note = f"🎬 视频体积超限（>{max(1, max_video_bytes // (1024 * 1024))}MB），已发封面与链接"
+                    video_note = f"🎬 视频超过下载上限（>{max(1, max_video_bytes // (1024 * 1024))}MB），已发封面与链接"
                     continue
                 vurl = str(durl[0].get("url") or "").strip()
                 if not vurl:
@@ -1478,15 +1489,18 @@ def parse_bilibili_rich(
                         vp,
                         media_dir,
                         target_bytes=video_target_bytes,
+                        hard_max_bytes=video_send_max_bytes,
                         max_duration_s=max_duration_s,
                     )
-                    if prep_status:
-                        video_note = "🎬 视频超过微信直发上限，已发预览图与原链接"
+                    if prep_status == "too_large_after_compress":
+                        video_note = _video_send_limit_note(video_send_max_bytes)
+                    elif prep_status:
+                        video_note = "🎬 视频暂未附带，可打开原链接观看"
                     else:
                         video_note = ""
                     break
                 if verr == "too_large":
-                    video_note = f"🎬 视频体积超限（>{max(1, max_video_bytes // (1024 * 1024))}MB），已发封面与链接"
+                    video_note = f"🎬 视频超过下载上限（>{max(1, max_video_bytes // (1024 * 1024))}MB），已发封面与链接"
             except Exception:
                 continue
     elif dur > max_duration_s > 0:
@@ -1606,6 +1620,7 @@ def parse_twitter_rich(
     *,
     max_video_bytes: int = 100 * 1024 * 1024,
     video_target_bytes: int = 14 * 1024 * 1024,
+    video_send_max_bytes: int = _DEFAULT_VIDEO_SEND_BYTES,
     max_video_duration_s: int = 480,
 ) -> tuple[str, tuple[OutboundItem, ...], dict[str, Any]] | None:
     """Parse X/Twitter status via public FxTwitter JSON API -> full text + original images & MP4 videos."""
@@ -1711,6 +1726,7 @@ def parse_twitter_rich(
                         vp,
                         media_dir,
                         target_bytes=video_target_bytes,
+                        hard_max_bytes=video_send_max_bytes,
                         max_duration_s=max_video_duration_s,
                     )
                     if kf_path is not None and kf_path.is_file():
@@ -1719,10 +1735,8 @@ def parse_twitter_rich(
                         downloaded = final_vp
                         total_orig_bytes += orig_b
                         total_final_bytes += final_b
-                    elif prep_status == "too_long":
-                        last_err = "too_long"
                     else:
-                        last_err = "too_large"
+                        last_err = prep_status
                     break
                 last_err = verr
                 if verr not in ("too_large", "download_failed") and not verr.startswith("http_"):
@@ -1733,9 +1747,11 @@ def parse_twitter_rich(
             thumb = str(vd.get("thumbnail_url") or "").strip()
             if thumb and thumb not in img_urls:
                 img_urls.append(thumb)
-            if last_err == "too_large":
+            if last_err == "too_large_after_compress":
+                video_notes.append(_video_send_limit_note(video_send_max_bytes))
+            elif last_err == "too_large":
                 mb_lim = max(1, max_video_bytes // (1024 * 1024))
-                video_notes.append(f"🎬 视频超过 {mb_lim}MB 上限，已发封面图（可点原链接观看）")
+                video_notes.append(f"🎬 视频超过 {mb_lim}MB 下载上限，已发封面图（可点原链接观看）")
             elif last_err == "too_long":
                 video_notes.append("🎬 视频时长超过直发上限，已发封面图（可点原链接观看）")
             elif cands:
@@ -1822,6 +1838,7 @@ def build_auto_url_reply(
     fallback_text: str = "",
     max_video_bytes: int = 100 * 1024 * 1024,
     video_target_bytes: int = 14 * 1024 * 1024,
+    video_send_max_bytes: int = _DEFAULT_VIDEO_SEND_BYTES,
     max_video_duration_s: int = 480,
     bilibili_max_duration_s: int = 300,
     cache_ttl_s: float = 3600.0,
@@ -1838,6 +1855,9 @@ def build_auto_url_reply(
     if blocked_platform is not None:
         return _NSFW_BLOCK_MESSAGE, (), _make_blocked_record(blocked_platform, url)
     cache_key = canonicalize_social_url(url)
+    # Never serve a cached attachment prepared under different video limits.
+    video_policy = (max_video_bytes, video_target_bytes, video_send_max_bytes,
+                    max_video_duration_s, bilibili_max_duration_s)
     now = time.time()
     inflight_entry: dict[str, Any] | None = None
     is_owner = False
@@ -1845,7 +1865,8 @@ def build_auto_url_reply(
     if cache_key and cache_ttl_s > 0:
         with _URL_CACHE_LOCK:
             cached = _URL_RESULT_CACHE.get(cache_key)
-            if cached and (now - float(cached.get("ts") or 0.0)) <= cache_ttl_s:
+            if (cached and cached.get("video_policy") == video_policy
+                    and now - float(cached.get("ts") or 0.0) <= cache_ttl_s):
                 mat = _materialize_cached_media(media_dir, cached.get("media_specs") or [])
                 if mat is not None:
                     return str(cached.get("text") or ""), mat, (
@@ -1863,7 +1884,8 @@ def build_auto_url_reply(
         inflight_entry["event"].wait(timeout=120.0)
         with _URL_CACHE_LOCK:
             cached = _URL_RESULT_CACHE.get(cache_key)
-            if cached and (time.time() - float(cached.get("ts") or 0.0)) <= cache_ttl_s:
+            if (cached and cached.get("video_policy") == video_policy
+                    and time.time() - float(cached.get("ts") or 0.0) <= cache_ttl_s):
                 mat = _materialize_cached_media(media_dir, cached.get("media_specs") or [])
                 if mat is not None:
                     return str(cached.get("text") or ""), mat, (
@@ -1879,6 +1901,7 @@ def build_auto_url_reply(
                 media_dir,
                 max_video_bytes=max_video_bytes,
                 video_target_bytes=video_target_bytes,
+                video_send_max_bytes=video_send_max_bytes,
                 max_video_duration_s=max_video_duration_s,
             )
         elif any(d in host for d in ("bilibili.com", "b23.tv")):
@@ -1887,6 +1910,7 @@ def build_auto_url_reply(
                 media_dir,
                 max_video_bytes=max_video_bytes,
                 video_target_bytes=video_target_bytes,
+                video_send_max_bytes=video_send_max_bytes,
                 max_duration_s=bilibili_max_duration_s,
             )
         elif any(d in host for d in ("x.com", "twitter.com")):
@@ -1895,6 +1919,7 @@ def build_auto_url_reply(
                 media_dir,
                 max_video_bytes=max_video_bytes,
                 video_target_bytes=video_target_bytes,
+                video_send_max_bytes=video_send_max_bytes,
                 max_video_duration_s=max_video_duration_s,
             )
             if res is not None:
@@ -1923,9 +1948,10 @@ def build_auto_url_reply(
             if resolved_url and resolved_url != url:
                 remember_blocked_url(db, scope_id, resolved_url, platform)
         if cache_key and cache_ttl_s > 0 and (text_out or media_out):
-            specs = _store_media_into_cache(media_dir, media_out, cache_key)
+            specs = _store_media_into_cache(media_dir, media_out, f"{video_policy}:{cache_key}")
             with _URL_CACHE_LOCK:
                 _URL_RESULT_CACHE[cache_key] = {
+                    "video_policy": video_policy,
                     "ts": time.time(),
                     "text": text_out,
                     "media_specs": specs,

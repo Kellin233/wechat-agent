@@ -4,6 +4,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -22,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from wechat_agent.billing import BEIJING, Billing, BudgetExceeded, YUAN
 from wechat_agent.config import AgentConfig
+from wechat_agent.core.video_limits import video_settings
 from wechat_agent.core.voice_profile import binding_path, bind_voice, load_profile
 from wechat_agent.memory.context import parse_persona_frontmatter
 from wechat_agent.gateway.http_server import build_runtime, make_http_server
@@ -667,6 +669,9 @@ class Panel:
             self.refresh()
             if action in ("state", "load"):
                 self.sync_peers()
+            if action == "video":
+                with self.db.transaction() as conn:
+                    return video_settings(conn, self.cfg, args)
             if action == "permissions":
                 return self.permissions(args)
             if action == "state":
@@ -807,6 +812,23 @@ class Panel:
             raise ValueError("未知操作")
 
 
+class VideoPanel:
+    """Only the video settings of an existing agent. Never starts or stops a worker."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    def dispatch(self, action, args):
+        if action == "load":
+            return {"videoOnly": True}
+        if action != "video":
+            raise ValueError("此控制台仅管理链接视频")
+        # Do not initialize a new database or run migrations on a live service.
+        uri = self.cfg.db_path.resolve().as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True)) as conn, conn:
+            return video_settings(conn, self.cfg, args)
+
+
 def make_server(panel, secret, port=8790):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -838,7 +860,8 @@ def make_server(panel, secret, port=8790):
             self.reply((STATIC / path).read_bytes(), mime=mime)
 
         def do_POST(self):
-            if (not self.local() or self.headers.get("Origin", URL) != URL
+            origin = f"http://127.0.0.1:{self.server.server_port}"
+            if (not self.local() or self.headers.get("Origin", origin) != origin
                     or not secrets.compare_digest(self.headers.get("Authorization", ""), "Bearer " + secret)):
                 return self.reply({"error": "请双击管理面板启动文件重新登录"}, 403)
             try:
@@ -848,10 +871,12 @@ def make_server(panel, secret, port=8790):
                 args = json.loads(self.rfile.read(length))
                 action = self.path[5:]
                 if action == "exit":
-                    with panel.lock:
-                        panel.control("stop")
+                    if isinstance(panel, Panel):
+                        with panel.lock:
+                            panel.control("stop")
+                    self.reply({})
                     threading.Thread(target=self.server.shutdown, daemon=True).start()
-                    return self.reply({})
+                    return
                 self.reply(panel.dispatch(action, args))
             except BudgetExceeded:
                 self.reply({"error": "预算不足，本次请求已拦截"}, 409)
@@ -869,8 +894,32 @@ def make_server(panel, secret, port=8790):
     return ConsoleServer(("127.0.0.1", port), Handler)
 
 
+def serve_video_panel():
+    panel = VideoPanel(AgentConfig.from_env(ROOT / ".env"))
+    panel.dispatch("video", {})  # Fail early if the running agent's database is missing.
+    key = secrets.token_urlsafe(32)
+    with make_server(panel, key, port=8791) as server:
+        login = f"http://127.0.0.1:{server.server_port}/#{key}"
+        if "--no-open" in sys.argv:
+            # An SSH launcher consumes the login URL and keeps stdin open for its lifetime.
+            print(login, flush=True)
+
+            def watch_client():
+                while os.read(0, 1):
+                    pass
+                server.shutdown()
+
+            threading.Thread(target=watch_client, daemon=True).start()
+        else:
+            webbrowser.open(login)
+        server.serve_forever()
+
+
 def main():
     os.chdir(ROOT)
+    if "--video-only" in sys.argv:
+        serve_video_panel()
+        return
     if "--worker" in sys.argv:
         worker()
         return

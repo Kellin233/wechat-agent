@@ -54,3 +54,8 @@ dialog{max-width:min(450px,90vw)}dialog p{margin:12px 0 22px;white-space:pre-wra
 #toast{position:fixed;bottom:30px;left:50%;transform:translateX(-50%);background:#133933;color:white;border-radius:12px;padding:13px 22px;box-shadow:0 5px 25px #0002;max-width:90vw;z-index:3}
 @media(max-width:1020px){aside{width:182px;padding:24px 10px}main{margin-left:182px;padding:24px 20px}.grid{grid-template-columns:minmax(0,1fr)}.card{padding:16px}.stat{font-size:24px}}
 @media(max-width:760px){aside{position:static;width:100%;padding:14px}.brand{font-size:17px}.brand svg{width:28px;height:28px}nav{display:flex;overflow:auto;margin:14px 0 0;gap:5px}nav button{white-space:nowrap;width:auto;padding:9px;gap:6px;margin:0}nav svg{display:none}footer{position:absolute;right:12px;top:5px;padding:0;border:0}footer small,.local{display:none}main{margin:0;padding:18px 14px}h1{font-size:22px}header{margin-bottom:16px}.cards,.fields{grid-template-columns:1fr;gap:10px}.hero{padding:20px}.hero svg{opacity:.38}.hero p{max-width:85%}.hero h2{font-size:21px}.stat{margin:0}.cards .card{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap}.cards small{width:100%}.badge{padding:5px 8px}.row{gap:7px}button{padding:8px 12px}}
+.video-only main{margin:0 auto;max-width:1000px}
+#videoSettings[aria-busy]{opacity:.7;pointer-events:none}
+#videoSettings h3 small{margin-left:6px;font-weight:400}
+#videoSettings .cards{padding-top:16px;border-top:1px solid var(--line)}
+#videoSettings .fields .fields{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
