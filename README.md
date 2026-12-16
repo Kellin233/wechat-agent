@@ -167,6 +167,14 @@ repeat_breakers:
 
 ---
 
+## D 版音色样本
+
+下载 [可莉 D 版](personas/samples/klee-D.wav) 或 [刻晴 D 版](personas/samples/keqing-D.wav)。样本仅供有权使用该声音的用户复刻。请先确认授权范围。
+
+配置北京地域的 DASHSCOPE_API_KEY 后，暂停自动回复，在「人设与音色」选择角色，展开「管理音色绑定」，点击「复刻并绑定 D 版」。确认后上传 WAV，百炼就绪后自动绑定。等待期间请留在当前角色页。超时可从音色库选择刚创建的音色并点击「检查并绑定」。重新复刻的效果可能略有差异。
+
+绑定保存在本机 personas/.voices/，部署脚本会保留此目录。使用命令行时可运行 `python scripts/voice_enroll.py personas/samples/klee-D.wav --authorized`，再将返回的 ID 绑定到对应角色。
+
 ## Windows 本机控制台
 
 默认提供可莉和刻晴，新会话预选可莉。每个会话可在「会话管理」单独选择人设。已绑定的复刻音色优先使用，绑定信息保存在本机 `personas/.voices/`，不会随代码提交。

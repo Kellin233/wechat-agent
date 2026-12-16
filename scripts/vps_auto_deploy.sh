@@ -87,7 +87,7 @@ sync_code_from_staging() {
   for d in "${dirs[@]}"; do
     if [[ -d "${STAGING_DIR}/${d}" ]]; then
       mkdir -p "${APP_DIR}/${d}"
-      rsync -a --delete --exclude='__pycache__' --exclude='*.pyc' "${STAGING_DIR}/${d}/" "${APP_DIR}/${d}/"
+      rsync -a --delete --exclude='/.voices/' --exclude='__pycache__' --exclude='*.pyc' "${STAGING_DIR}/${d}/" "${APP_DIR}/${d}/"
     fi
   done
   local root_files=(pyproject.toml CLAUDE.md README.md .env.example .gitignore LICENSE)

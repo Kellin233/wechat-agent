@@ -854,10 +854,15 @@ def make_server(panel, secret, port=8790):
         def do_GET(self):
             assets = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
                       "/style.css": ("style.css", "text/css")}
+            for role in ("klee", "keqing"):
+                assets[f"/samples/{role}-D.wav"] = (ROOT / "personas" / "samples" / f"{role}-D.wav", "audio/wav")
             if not self.local() or self.path not in assets:
                 return self.reply({}, 404)
             path, mime = assets[self.path]
-            self.reply((STATIC / path).read_bytes(), mime=mime)
+            file = STATIC / path
+            if not file.is_file():
+                return self.reply({}, 404)
+            self.reply(file.read_bytes(), mime=mime)
 
         def do_POST(self):
             origin = f"http://127.0.0.1:{self.server.server_port}"

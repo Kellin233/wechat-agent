@@ -121,6 +121,7 @@ function voices(){
  (Object.keys(library).length?select('从音色库选择','library','',{'':'选择已保存音色',...library}):'')+
  '<div class="fields"><label>音色名称<input id="voiceName" maxlength="60" placeholder="为音色取个名字"></label><label>复刻音色 ID<input id="voiceid" placeholder="粘贴已有 ID 或上传样本生成"></label></div>'+
  row(btn('register','保存到音色库')+btn('bind','检查并绑定','primary')+(bound?btn('reset','恢复默认音色'):''))
+ +(['klee','keqing'].includes(selected)?'<h3>'+esc(names[selected])+' · D 版录音样本</h3>'+row('<a download href="/samples/'+selected+'-D.wav">下载 WAV</a>'+btn('cloneD','复刻并绑定 D 版','primary'))+'<small>请确认有权使用样本。将使用本机配置的百炼账号创建独立音色。</small>':'')
  +'<h3>从录音复刻</h3><input id="file" type="file" accept=".wav"><label class="check"><input id="authorized" type="checkbox">我有权使用此声音并同意上传至百炼</label>'+btn('enroll','创建复刻音色')+'<small>上传不超过 10 MB 的 WAV。创建后加入音色库，检查并绑定后才改变当前人设。</small></div></details>');
 }
 function simulate(){return card(between('<h2>独立单轮模拟</h2>'+picker())+'<p>全部工具可用。联网、模型和语音调用可能产生费用。权限、记忆和提醒仅在本轮临时库生效，消息不会发到微信。</p><div class="fields"><label>场景<select id="simScope"><option value="dm">私聊</option><option value="group">群聊</option></select></label><label class="check"><input type="checkbox" id="simAdmin">模拟超级管理员</label></div><textarea id="message" maxlength="1000" placeholder="试试：用语音告诉我，今天最开心的事是什么？"></textarea>'+row(btn('simulate','生成回复','primary')+btn('clear','清空'))+'<div id="player" class="stack"></div>')}
@@ -356,6 +357,27 @@ async function act(id){
   if(id==='reset')delete clones[persona];else clones[persona]=voice;
   if(tab===2&&selected===persona)render();
   toast('音色已更新');return
+ }
+ if(id==='cloneD'){
+  const persona=selected,name=names[persona]+' D 版';
+  if(!idle()||dirty)throw Error('请先暂停服务并保存设置');
+  if(!await ask('确认有权使用并上传样本？',name+' 录音将上传至百炼，可能产生费用。就绪后会替换当前绑定。'))return;
+  const response=await fetch('/samples/'+persona+'-D.wav');
+  if(!response.ok)throw Error('未找到 D 版 WAV 文件');
+  const blob=await response.blob(),reader=new FileReader();
+  const sample=await new Promise((ok,bad)=>{reader.onload=()=>ok(reader.result.split(',')[1]);reader.onerror=bad;reader.readAsDataURL(blob)});
+  const {id:voice}=await api('enroll',{persona,name,sample,authorized:true});
+  library[voice]=name;
+  toast('音色已加入音色库，正在等待百炼就绪');
+  for(let i=0;i<20;i++){
+   if(i)await new Promise(resolve=>setTimeout(resolve,3000));
+   if(tab!==2||selected!==persona||!idle())break;
+   try{await api('bind',{persona,id:voice})}
+   catch(e){if(e.message.includes('尚未就绪'))continue;throw e}
+   clones[persona]=voice;if(tab===2&&selected===persona)render();
+   toast(name+' 已绑定');return
+  }
+  toast('已保存在音色库，稍后可检查并绑定，无需重复上传');return
  }
  if(id==='enroll'){
   const name=$('#voiceName').value.trim();if(!name)throw Error('请先填写音色名称');

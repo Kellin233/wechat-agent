@@ -42,7 +42,7 @@ def panel(tmp_path, monkeypatch):
         return buf.getvalue()
 
     monkeypatch.setattr(ui.DashScopeVoice, "synthesize", fake_tts)
-    monkeypatch.setattr(ui.DashScopeVoice, "enroll", lambda *args: "fake-voice")
+    monkeypatch.setattr(ui.DashScopeVoice, "enroll", lambda *args: "fake-klee-D")
     monkeypatch.setattr(ui.DashScopeVoice, "voice_status", lambda *args: "OK")
     p = ui.Panel()
     yield p
@@ -384,6 +384,12 @@ def test_console_browser(panel, monkeypatch, tmp_path):
         click("确认")
         visible("暂无授权")
         click("人设与音色")
+        with page.expect_download() as wav:
+            page.get_by_role("link", name="下载 WAV").click()
+        assert wav.value.path().read_bytes() == (ui.ROOT / "personas/samples/klee-D.wav").read_bytes()
+        click("复刻并绑定 D 版")
+        click("确认")
+        visible("可莉 D 版")
         click("开心 ▷")
         page.locator("audio").wait_for()
         assert page.locator('[data-path="selected"] option').all_text_contents() == ["可莉", "刻晴"]
@@ -645,3 +651,15 @@ def test_video_panel_http_is_restricted(panel, monkeypatch):
         assert c.post("/api/video", json={"limits": limits}).json()["limits"] == limits
         assert c.post("/api/exit", json={}).status_code == 200
         assert panel.dispatch("video", {})["limits"] == limits
+
+
+@pytest.mark.parametrize("persona", ["klee", "keqing"])
+def test_bundled_sample(panel, monkeypatch, persona):
+    with local_http(panel, monkeypatch) as url, httpx.Client(base_url=url, trust_env=False) as c:
+        assert c.get("/samples/assistant-D.wav").status_code == 404
+        assert c.get("/samples/klee.txt").status_code == 404
+        response = c.get(f"/samples/{persona}-D.wav")
+        assert response.headers["content-type"].startswith("audio/wav")
+        with wave.open(io.BytesIO(response.content)) as audio:
+            assert (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) == (1, 2, 24000)
+            assert 10 < audio.getnframes() / audio.getframerate() < 20
