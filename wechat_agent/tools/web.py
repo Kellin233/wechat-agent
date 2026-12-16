@@ -2361,9 +2361,75 @@ def _h_web_search(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     return ToolResult(ok=True, data=data, display_text=text, llm_summary=text)
 
 
+def _share_target(ctx: ToolContext) -> str:
+    """Resolve the current event inside its account and scope, before using any page cache."""
+    def single(text: str) -> str:
+        urls = extract_urls(text)
+        return urls[0] if len(urls) == 1 else ""
+
+    with ctx.db.read() as conn:
+        row = conn.execute(
+            "SELECT id,account_id,content,msg_type,refer_event_id,refer_svrid,refer_summary,created_at "
+            "FROM normalized_messages WHERE event_id=? AND scope_id=?", (ctx.event_id, ctx.scope.scope_id)
+        ).fetchone()
+        if not row:
+            return ""
+        if extract_urls(row["content"]):
+            return single(row["content"])
+
+        bounds = (ctx.scope.scope_id, row["account_id"], row["id"])
+        before = "FROM normalized_messages WHERE scope_id=? AND account_id=? AND id<? "
+        ref = row["refer_event_id"]
+        if ref or row["refer_svrid"] or row["refer_summary"] or row["msg_type"] == "quote":
+            if not ref:
+                # Match the same 300-character excerpt used by parse_wechat_appmsg_xml.
+                quoted = "".join(row["refer_summary"].split())
+                replies = conn.execute("SELECT event_id,substr(content,1,300) AS excerpt " + before +
+                                       "AND (is_bot=1 OR msg_type='card') ORDER BY id DESC LIMIT 80", bounds)
+                matches = []
+                for reply in replies:
+                    body = "".join(reply["excerpt"].split())
+                    if body and (quoted == body or quoted.endswith("：" + body)):
+                        matches.append(reply["event_id"])
+                if len(matches) != 1:
+                    return ""
+                ref = matches[0]
+            source = conn.execute("SELECT is_bot,content " + before + "AND event_id=?", (*bounds, ref)).fetchone()
+            if not source:
+                return ""
+            if source["is_bot"] and ref.startswith("bot:"):
+                # _record_bot_silver_in_tx stores the reply as bot:<original inbound event_id>.
+                source = conn.execute("SELECT content " + before + "AND event_id=? AND is_bot=0",
+                                      (*bounds, ref[4:])).fetchone()
+            return single(source["content"]) if source else ""
+
+        # Two consecutive product cards make a question like '多少钱' ambiguous.
+        recent = conn.execute("SELECT created_at,content " + before +
+                              "AND is_bot=0 AND msg_type IN ('text','card') ORDER BY id DESC LIMIT 30", bounds)
+        first_time = None
+        links: set[str] = set()
+        for message in recent:
+            if row["created_at"] - message["created_at"] > 1800:
+                break
+            if first_time is not None and first_time - message["created_at"] > 30:
+                break
+            urls = extract_urls(message["content"])
+            if urls:
+                if first_time is None:
+                    first_time = message["created_at"]
+                links.update(urls)
+        return links.pop() if len(links) == 1 else ""
+
+
 def _h_summarize_recent_share(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     if ctx.provider is None:
         return ToolResult(ok=False, display_text="模型后端未就绪。", error="no_provider")
+    if ctx.event_id:
+        target = _share_target(ctx)
+        if not target:
+            msg = "无法确定你指的是哪条分享，请引用具体卡片或发一下原链接。"
+            return ToolResult(ok=False, display_text=msg, llm_summary=msg, error="share_target_unclear")
+        return _h_url_summary(ctx, {"url": target, "focus": str(args.get("focus") or "").strip()})
     rec = load_last_share(ctx.db, ctx.scope.scope_id)
     outbound_media: tuple[OutboundItem, ...] = ()
     if not rec and ctx.scope.scope_type == "group" and ctx.config is not None:
@@ -2422,7 +2488,7 @@ def _h_summarize_recent_share(ctx: ToolContext, args: dict[str, Any]) -> ToolRes
 def _h_read_url(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
     url = str(args.get("url") or "").strip()
     if url:
-        return _h_url_summary(ctx, {"url": url})
+        return _h_url_summary(ctx, {"url": url, "focus": str(args.get("focus") or "").strip()})
     return _h_summarize_recent_share(ctx, {"focus": str(args.get("focus") or "").strip()})
 
 
@@ -2434,12 +2500,12 @@ def register_web_tools(registry: ToolRegistry) -> None:
             expensive=True,
             description=(
                 "读取公网网页/GitHub/小红书/B站链接的正文与配图内容（带 SSRF 防护）；"
-                "不传 url 时自动读取当前会话最近缓存或刚发的小红书/B站分享卡片与配图。"
+                "不传 url 时优先读取当前消息引用的分享卡片，其次读取当前会话中明确的最近分享。"
             ),
             parameters_schema={
                 "type": "object",
                 "properties": {
-                    "url": {"type": "string", "description": "可选：公网 http/https 链接；留空则读取本会话最近的分享卡片"},
+                    "url": {"type": "string", "description": "可选：公网 http/https 链接；留空则优先读引用的卡片，未引用时读最近的单条分享"},
                     "focus": {"type": "string", "description": "可选：希望重点关注的内容方向"},
                 },
                 "additionalProperties": False,
