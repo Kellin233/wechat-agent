@@ -85,6 +85,15 @@ def test_round_trip(rt):
     assert rt.poll_next_outbound(0) is None
 
 
+def test_voice_companion_and_speech_use_plain_text(rt):
+    rt.provider.chat.return_value = LLMResponse(tool_calls=(ToolCall("say", "send_voice", {
+        "text": "**在的**", "companion": "点[这里](https://example.org/test)"}),))
+    result = rt.handle_event(message())
+    assert len(result.outbound_ids) == 2
+    assert [rt.poll_next_outbound(0)["text"] for _ in range(2)] == ["在的", "点这里 https://example.org/test"]
+    assert DashScopeVoice.synthesize.call_args.args[0] == "在的"
+
+
 def test_mute_scope_and_expiry(rt):
     allowed = lambda uid, text, t: voice_allowed(rt.db, "group:g", uid, text, t)
     assert not allowed("a", "以后别发语音了", 100)

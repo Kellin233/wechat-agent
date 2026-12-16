@@ -35,6 +35,7 @@ from wechat_agent.billing import Billing, BudgetExceeded
 from wechat_agent.providers.openai_compat import OpenAICompatProvider
 from wechat_agent.providers.codex_responses import CodexResponsesProvider
 from wechat_agent.core.bubbles import split_conversational_bubbles
+from wechat_agent.core.wechat_text import render_reply, wechat_text
 from wechat_agent.core.coalescer import (
     BurstBuffer as _BurstBuffer,
     EmptyMentionBuffer as _EmptyMentionBuffer,
@@ -764,7 +765,7 @@ class SessionRuntime:
                 res = spec.handler(ctx, {})
             if res.ok:
                 if res.display_text:
-                    items.append(OutboundItem(kind="text", text=res.display_text))
+                    items.append(OutboundItem(kind="text", text=wechat_text(res.display_text)))
                 items.extend(res.outbound_media)
 
         if items:
@@ -1337,6 +1338,7 @@ class SessionRuntime:
                 db=self.db,
                 scope_id=scope.scope_id,
             )
+            summary_text = wechat_text(summary_text)
             if not summary_text and not media_items:
                 with self._rate_lock:
                     self._recent_scope_urls.pop((scope.scope_id, url_key), None)
@@ -2478,6 +2480,8 @@ class SessionRuntime:
                     res = spec.handler(ctx, parsed_args)
                     cmd_exec_ok = bool(res.ok)
                     reply_text = res.display_text or ("" if res.outbound_media else (res.error or "已处理。"))
+                    if spec.name in {"group_summary", "member_profile", "summarize_recent_share", "url_summary", "web_search"}:
+                        reply_text = wechat_text(reply_text)
                     outbound_items = (
                         (OutboundItem(kind="text", text=reply_text),) + res.outbound_media
                         if reply_text
@@ -2981,6 +2985,8 @@ class SessionRuntime:
             reply_committed = False
             voice_manifest = ""
             try:
+                original_text = loop_res.final_text
+                loop_res = render_reply(loop_res)
                 total_in_tok = loop_res.input_tokens + (planner_decision.input_tokens if planner_decision else 0)
                 total_out_tok = loop_res.output_tokens + (planner_decision.output_tokens if planner_decision else 0)
 
@@ -3041,6 +3047,7 @@ class SessionRuntime:
                     and voice_index is None
                     and all(item.kind == "text" for item in outbound_items)
                     and loop_res.final_text
+                    and original_text == loop_res.final_text
                 ):
                     bubbles = split_conversational_bubbles(loop_res.final_text)
                     if len(bubbles) > 1:

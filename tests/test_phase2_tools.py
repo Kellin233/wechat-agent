@@ -381,8 +381,8 @@ def test_profile_and_summary_do_not_pollute_long_term_memory(tmp_path: Path) -> 
     rt, _ = _make_rt(
         tmp_path,
         [
-            LLMResponse(content="娱乐头衔：深夜问号裁判。"),
-            LLMResponse(content="要点：大家聊了开机和代码架构。"),
+            LLMResponse(content="**娱乐头衔**：深夜问号裁判。"),
+            LLMResponse(content="**要点**：大家聊了开机和代码架构。"),
         ],
     )
     rt.set_group_enabled("gp@chatroom", True, display_name="画像群")
@@ -411,6 +411,7 @@ def test_profile_and_summary_do_not_pollute_long_term_memory(tmp_path: Path) -> 
         )
     )
     assert "群友画像 · 小张" in prof.reply_text
+    assert "娱乐头衔：深夜问号裁判。" in prof.reply_text
 
     summ = rt.handle_event(
         InboundEvent(
@@ -424,6 +425,7 @@ def test_profile_and_summary_do_not_pollute_long_term_memory(tmp_path: Path) -> 
         )
     )
     assert "群聊总结" in summ.reply_text
+    assert "要点：大家聊了开机和代码架构。" in summ.reply_text
 
     # Confirm zero rows were written into long-term `memory_items`
     with rt.db.read() as conn:

@@ -265,7 +265,25 @@ def test_structured_rich_replies_enqueue_single_bubble(tmp_path: Path, text: str
         res = rt.handle_event(_group_event(f"skip-{len(text)}", "在吗"))
         assert len(res.outbound_ids) == 1
         cmds = _drain_outbound(rt)
-        assert [c["text"] for c in cmds] == [text]
+        visible = text.replace("```python\n", "").replace("```\n", "").replace("\n- ", "\n• ")
+        assert [c["text"] for c in cmds] == [visible]
+        assert res.reply_text == visible
+    finally:
+        rt.db.close()
+
+
+def test_wechat_reply_is_identical_in_outbox_quote_and_context(tmp_path: Path) -> None:
+    raw = "## **重点**\n- 先试 `demo_id`\n- [链接](https://example.org/a_b)"
+    visible = "【重点】\n• 先试 demo_id\n• 链接 https://example.org/a_b"
+    rt = _make_rt(tmp_path, [LLMResponse(content=raw)])
+    try:
+        rt.set_group_enabled("g1@chatroom", True)
+        res = rt.handle_event(_group_event("plain", "说说重点"))
+        assert res.reply_text == visible
+        assert [item["text"] for item in _drain_outbound(rt)] == [visible]
+        with rt.db.read() as c:
+            assert c.execute("SELECT content FROM normalized_messages WHERE is_bot=1").fetchone()[0] == visible
+            assert json.loads(c.execute("SELECT messages_json FROM turns").fetchone()[0])[-1]["content"] == visible
     finally:
         rt.db.close()
 
@@ -281,7 +299,7 @@ def test_short_dm_and_slash_replies_stay_single(tmp_path: Path) -> None:
         rt_short.db.close()
 
     # Long DM reply is never split
-    rt_dm = _make_rt(tmp_path / "dm", [LLMResponse(content=LONG_THREE)])
+    rt_dm = _make_rt(tmp_path / "dm", [LLMResponse(content=f"**{LONG_THREE}**")])
     try:
         res = rt_dm.handle_event(
             InboundEvent(
@@ -294,6 +312,8 @@ def test_short_dm_and_slash_replies_stay_single(tmp_path: Path) -> None:
             )
         )
         assert len(res.outbound_ids) == 1
+        assert res.reply_text == LONG_THREE
+        assert _drain_outbound(rt_dm)[0]["text"] == LONG_THREE
     finally:
         rt_dm.db.close()
 

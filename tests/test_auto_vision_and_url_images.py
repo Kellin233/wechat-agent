@@ -341,7 +341,7 @@ def test_auto_url_emits_configurable_forward_bundle_when_enabled(tmp_path: Path,
     monkeypatch.setattr(
         session_mod,
         "build_auto_url_reply",
-        lambda **kw: ("📕 小红书标题\n正文", fake_media, {"platform": "xiaohongshu", "url": kw["url"], "text": "📕 小红书标题"}),
+        lambda **kw: ("📕 **小红书标题**\n正文", fake_media, {"platform": "xiaohongshu", "url": kw["url"], "text": "📕 小红书标题"}),
     )
 
     out = rt.handle_event(
