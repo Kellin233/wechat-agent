@@ -58,6 +58,76 @@ def _make_runtime(tmp_path: Path) -> tuple[SessionRuntime, RecordingProvider]:
     return rt, provider
 
 
+def test_local_persona_text_is_selected_per_scene_and_refreshed(tmp_path: Path) -> None:
+    from wechat_agent.core.voice_profile import load_profile
+    from wechat_agent.memory.context import CORE_POLICY, load_persona_meta
+
+    rt, provider = _make_runtime(tmp_path)
+    root = rt.config.data_dir / "persona_prompts"
+    root.mkdir()
+    voice = load_profile(rt.config, "assistant")
+    meta = load_persona_meta(rt.config.personas_dir, "assistant")
+    group = "synthetic@chatroom"
+    rt.set_group_enabled(group, True)
+
+    def ask(key, is_group):
+        calls = len(provider.calls)
+        rt.handle_event(InboundEvent(key, group if is_group else "wxid_admin", is_group,
+                                     "wxid_admin", "Alice", "问候 " + key, mentioned=True))
+        assert len(provider.calls) > calls
+        instructions = provider.calls[-1]["instructions"]
+        assert instructions.count(CORE_POLICY) == 1
+        return instructions
+
+    try:
+        direct = root / "assistant.dm.txt"
+        public = root / "assistant.group.txt"
+        long_text = "合成私聊设定" + "甲乙丙丁" * 800 + "结尾"
+        direct.write_text(long_text, encoding="utf-8-sig")
+        (root / "other.group.txt").write_text("其他人设", encoding="utf8")
+        assert ask("dm1", False).startswith(long_text)
+        default = ask("g1", True)
+        assert default.startswith("你是测试助手") and "合成私聊设定" not in default and "其他人设" not in default
+        public.write_text("合成群聊设定", encoding="utf8")
+        assert ask("g2", True).startswith("合成群聊设定")
+        direct.unlink()
+        assert ask("dm2", False).startswith("你是测试助手")
+        public.write_bytes(b"\xff")
+        assert ask("g3", True).startswith("你是测试助手")
+        assert load_profile(rt.config, "assistant") == voice
+        assert load_persona_meta(rt.config.personas_dir, "assistant") == meta
+    finally:
+        rt.db.close()
+
+
+def test_local_persona_text_requires_an_existing_role_and_a_regular_file(tmp_path: Path) -> None:
+    from wechat_agent.memory.context import ContextBuilder
+
+    base, root = tmp_path / "personas", tmp_path / "persona_prompts"
+    base.mkdir()
+    root.mkdir()
+    (base / "assistant.txt").write_text("默认", encoding="utf8")
+    (base / "测试 角色.md").write_text("原文", encoding="utf8")
+    (root / "other.dm.txt").write_text("未注册", encoding="utf8")
+    (tmp_path / "outside.txt").write_text("目录外", encoding="utf8")
+    builder = ContextBuilder(base, persona_prompts_dir=root)
+    assert builder._persona_body("other", "dm") == "默认"
+    assert builder._persona_body("../outside", "dm") == "默认"
+    local = root / "测试 角色.group.txt"
+    local.write_text("  \n", encoding="utf8")
+    assert builder._persona_body("测试 角色", "group") == "原文"
+    local.write_text("新正文", encoding="utf8")
+    assert builder._persona_body("测试 角色", "group") == "新正文"
+    local.unlink()
+    try:
+        local.symlink_to(tmp_path / "outside.txt")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:  # Windows without symlink privileges
+            return
+        raise
+    assert builder._persona_body("测试 角色", "group") == "原文"
+
+
 def test_dm_group_a_group_b_hard_isolation(tmp_path: Path) -> None:
     rt, provider = _make_runtime(tmp_path)
     rt.set_group_enabled("groupA@chatroom", True, display_name="A群")

@@ -335,14 +335,37 @@ class ContextBuilder:
         self,
         personas_dir: Path,
         *,
+        persona_prompts_dir: Path | None = None,
         skills_dir: Path | None = None,
         max_turns: int = 12,
         max_chars: int = 12000,
     ) -> None:
         self._personas_dir = personas_dir
+        self._persona_prompts_dir = persona_prompts_dir
         self._skills_dir = skills_dir
         self._max_turns = max_turns
         self._max_chars = max_chars
+
+    def _persona_body(self, name: str, scene: str) -> str:
+        """Read a host-managed body for this exact scene. Keep metadata in the base persona."""
+        if not name or Path(name).name != name or name == ".." or "\x00" in name:
+            return load_persona_text(self._personas_dir, "assistant")
+        root = self._persona_prompts_dir
+        if root is not None and scene in ("dm", "group"):
+            path = root / f"{name}.{scene}.txt"
+            try:
+                if (
+                    not root.is_symlink()
+                    and not path.is_symlink()
+                    and path.is_file()
+                    and name in list_available_personas(self._personas_dir)
+                ):
+                    text = path.read_text(encoding="utf-8-sig").strip()
+                    if text:
+                        return text
+            except (OSError, UnicodeError):
+                pass
+        return load_persona_text(self._personas_dir, name)
 
     def build_context(
         self,
@@ -371,7 +394,7 @@ class ContextBuilder:
                 section_id="persona",
                 priority=10,
                 trust="system",
-                content=load_persona_text(self._personas_dir, persona_name),
+                content=self._persona_body(persona_name, scope.scope_type),
             ),
             ContextSection(
                 section_id="scene",

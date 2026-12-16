@@ -329,6 +329,7 @@ class SessionRuntime:
         self._trace_sink = trace_sink
         self.context_builder = ContextBuilder(
             config.personas_dir,
+            persona_prompts_dir=config.data_dir / "persona_prompts",
             skills_dir=config.skills_dir,
             max_turns=config.history_max_turns,
             max_chars=config.history_max_chars,
