@@ -31,3 +31,31 @@ def test_wrong_post_never_accepted():
     page = Mock(url="https://weibo.com/1234/Other")
     page.locator.return_value.first.inner_text.return_value = "另一篇微博"
     assert not reader._extract(page, "https://weibo.com/1234/Example", False)
+
+
+def test_content_wait_uses_remaining_browser_budget(monkeypatch):
+    now = 5.0
+    monkeypatch.setattr(reader.time, "monotonic", lambda: now)
+    page = Mock(url="https://weibo.com/1234/Example")
+    page.locator.return_value.first.inner_text.return_value = "慢页面正文"
+
+    def navigate(*args, **kwargs):
+        nonlocal now
+        now += 2
+
+    page.goto.side_effect = navigate
+    assert reader._read_page(page, page.url, False, until=18.0) == "慢页面正文"
+    assert page.set_default_timeout.call_args.args[0] == 11000
+    assert reader._remaining_ms(6.0) == 1  # 0 disables Playwright's timeout
+
+
+@pytest.mark.parametrize("status,reason", [(2, "navigation_timeout"), (3, "content_timeout"),
+                                           (0, "no_content"), (1, "browser_error")])
+def test_failed_render_logs_only_safe_diagnostics(monkeypatch, caplog, status, reason):
+    monkeypatch.setattr(reader.Path, "is_file", lambda p: True)
+    run = Mock(return_value=Mock(returncode=status, stdout="", stderr="private-debug"))
+    monkeypatch.setattr(reader.subprocess, "run", run)
+    assert reader.render_public_share("https://weibo.com/1234/SecretID?token=private", timeout=6) is None
+    assert run.call_args.kwargs["timeout"] <= 6
+    assert reason in caplog.text and "elapsed_ms=" in caplog.text and "weibo" in caplog.text
+    assert "private" not in caplog.text and "SecretID" not in caplog.text

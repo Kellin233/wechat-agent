@@ -4,6 +4,7 @@ from __future__ import annotations
 import functools
 import html
 import ipaddress
+import logging
 import os
 from pathlib import Path
 import re
@@ -16,6 +17,8 @@ import time
 from urllib.parse import urljoin, urlsplit
 
 _SLOT = threading.BoundedSemaphore(1)
+_LOG = logging.getLogger(__name__)
+_NAV_TIMEOUT, _CONTENT_TIMEOUT = 2, 3
 _GOODS = "www.xiaohongshu.com"
 _XHS = ("xiaohongshu.com", "xhscdn.com", "xhscdn.net")
 _WEIBO = ("weibo.com", "weibo.cn", "sinaimg.cn", "sinaimg.com", "sina.cn", "sina.com.cn")
@@ -46,25 +49,40 @@ def render_public_share(url: str, timeout: float = 16) -> str | None:
     python = Path(__file__).resolve().parents[2] / ".venv-browser" / "bin" / "python"
     if not target or not python.is_file() or timeout <= 1:
         return None
-    until = time.monotonic() + min(22, timeout)
+    started = time.monotonic()
+    until = started + min(22, timeout)
+
+    def failed(reason: str) -> None:
+        _LOG.warning("public_share site=%s reason=%s elapsed_ms=%d", urlsplit(target).hostname,
+                     reason, (time.monotonic() - started) * 1000)
+
     if not _SLOT.acquire(timeout=min(8, timeout - 1)):
+        failed("queue_timeout")
         return None
     try:
         left = until - time.monotonic()
         if left <= 1:
+            failed("budget_exhausted")
             return None
         # No model credentials, proxy variables, account profile or original query parameters.
         with tempfile.TemporaryDirectory(prefix="agent-reader-") as home:
+            budget = min(14, left)
+            # The subprocess shares the host's monotonic clock. Reserve time for Chrome to exit.
+            stop_at = time.monotonic() + budget - 0.65
             res = subprocess.run(
-                [str(python), "-I", "-B", str(Path(__file__).resolve())], input=target,
+                [str(python), "-I", "-B", str(Path(__file__).resolve()), str(stop_at)], input=target,
                 cwd=home, env={"HOME": home, "TMPDIR": home, "PATH": os.defpath, "LANG": "C.UTF-8"},
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf8",
-                timeout=min(14, left), check=False,
+                timeout=budget, check=False,
             )
-            if res.returncode == 0:
-                return res.stdout.strip()[:3500] or None
-    except (OSError, subprocess.TimeoutExpired, UnicodeError):
-        pass
+            if res.returncode == 0 and res.stdout.strip():
+                return res.stdout.strip()[:3500]
+            failed({0: "no_content", _NAV_TIMEOUT: "navigation_timeout",
+                    _CONTENT_TIMEOUT: "content_timeout"}.get(res.returncode, "browser_error"))
+    except subprocess.TimeoutExpired:
+        failed("worker_timeout")
+    except (OSError, UnicodeError):
+        failed("worker_error")
     finally:
         _SLOT.release()
     return None
@@ -105,11 +123,22 @@ def _extract(page, target: str, goods: bool) -> str:
     return text[:3500]
 
 
-def _browse(target: str) -> str:
-    from playwright.sync_api import sync_playwright
+def _remaining_ms(until: float) -> int:
+    return max(1, int((until - time.monotonic()) * 1000))
+
+
+def _read_page(page, target: str, goods: bool, until: float) -> str:
+    page.goto(target, wait_until="commit", timeout=min(7000, _remaining_ms(until)))
+    page.set_default_timeout(_remaining_ms(until))
+    return _extract(page, target, goods)
+
+
+def _browse(target: str, until: float = 0) -> str:
+    from playwright.sync_api import TimeoutError as PageTimeout, sync_playwright
 
     goods = urlsplit(target).hostname == _GOODS
     domains = _XHS if goods else _WEIBO
+    until = until or time.monotonic() + 13
     count = 0
 
     def route_request(route):
@@ -120,7 +149,7 @@ def _browse(target: str) -> str:
             if (count <= 100 and req.resource_type in ("document", "script", "stylesheet", "xhr", "fetch")
                     and req.method in ("GET", "POST", "OPTIONS") and _allowed(req.url, domains)):
                 # Fetch one hop at a time. Never let a redirect go to another network.
-                resp = route.fetch(max_redirects=0, timeout=4500)
+                resp = route.fetch(max_redirects=0, timeout=min(6000, _remaining_ms(until)))
                 if not 300 <= resp.status < 400:
                     return route.fulfill(response=resp)
                 dest = urljoin(req.url, resp.headers.get("location", ""))
@@ -144,9 +173,10 @@ def _browse(target: str) -> str:
             ctx.route("**/*", route_request)
             ctx.route_web_socket("**/*", lambda ws: ws.close())
             page = ctx.new_page()
-            page.set_default_timeout(7000)
-            page.goto(target, wait_until="commit")
-            return _extract(page, target, goods)
+            try:
+                return _read_page(page, target, goods, until)
+            except PageTimeout:
+                raise SystemExit(_NAV_TIMEOUT if page.url == "about:blank" else _CONTENT_TIMEOUT)
         finally:
             browser.close()
 
@@ -154,4 +184,4 @@ def _browse(target: str) -> str:
 if __name__ == "__main__":
     address = public_target(sys.stdin.read(512))
     if address:
-        print(_browse(address))
+        print(_browse(address, float(sys.argv[1]) if len(sys.argv) > 1 else 0))
