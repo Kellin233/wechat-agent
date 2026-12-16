@@ -113,6 +113,8 @@ class ScopedMemory:
         clean = content.strip()
         if not clean:
             raise ValueError("memory content must not be empty")
+        if category == "persona_note" and (self.scope.scope_type != "group" or not subject_id.strip()):
+            raise ValueError("a persona note requires a group and a persona")
         now = time.time()
         with self._db.transaction() as conn:
             if source_event_id:
@@ -172,6 +174,13 @@ class ScopedMemory:
             ).fetchone()
             return _row_to_memory(row)
 
+    def add_persona_note(
+        self, persona: str, content: str, *, source_event_id: str | None = None,
+    ) -> MemoryItem:
+        """Keep a group's role-specific background out of the shared persona."""
+        return self.add(content, subject_id=persona.strip(), category="persona_note",
+                        source_event_id=source_event_id)
+
     def list_items(
         self,
         *,
@@ -179,6 +188,8 @@ class ScopedMemory:
         category: MemoryCategory | None = None,
         limit: int = 30,
     ) -> list[MemoryItem]:
+        if category == "persona_note" and (self.scope.scope_type != "group" or not subject_id):
+            return []
         clauses = ["scope_id = ?"]
         params: list[Any] = [self.scope_id]
         if subject_id is not None:
@@ -187,6 +198,9 @@ class ScopedMemory:
         if category is not None:
             clauses.append("category = ?")
             params.append(category)
+        else:
+            # A general memory query must never return another role's background.
+            clauses.append("category != 'persona_note'")
         params.append(max(1, int(limit)))
         sql = (
             "SELECT * FROM memory_items WHERE "
@@ -505,6 +519,20 @@ class ScopedMemory:
         return str(row["display_name"]) if row else user_id
 
 
+def prompt_exclusions(conn: sqlite3.Connection, scope_id: str, kind: str) -> set[str]:
+    """Exclude exact IDs from automatic context without altering the archive or /forget state."""
+    row = conn.execute("SELECT value FROM kv_state WHERE key = ?",
+                       ("prompt_exclusions:" + scope_id,)).fetchone()
+    if not row:
+        return set()
+    try:
+        data = json.loads(row[0])
+    except (ValueError, TypeError):
+        return set()
+    ids = data.get(kind) if isinstance(data, dict) else None
+    return {v for v in ids if isinstance(v, str)} if isinstance(ids, list) else set()
+
+
 class ScopedHistory:
     """Whole-turn conversation history bound to `(scope_id, context_version)`."""
 
@@ -515,6 +543,7 @@ class ScopedHistory:
     def load_recent_turns(self, *, max_turns: int = 12, max_chars: int = 12000) -> list[StoredTurn]:
         """Load recent complete turns, respecting both turn count and char budget."""
         with self._db.read() as conn:
+            excluded = prompt_exclusions(conn, self.scope.scope_id, "turns")
             rows = conn.execute(
                 """
                 SELECT turn_id, scope_id, context_version, actor_id, actor_name, messages_json, created_at
@@ -529,6 +558,8 @@ class ScopedHistory:
         selected: list[StoredTurn] = []
         used_chars = 0
         for r in rows:
+            if r["turn_id"] in excluded:
+                continue
             msgs = json.loads(r["messages_json"])
             turn_chars = sum(len(json.dumps(m, ensure_ascii=False)) for m in msgs)
             if selected and used_chars + turn_chars > max_chars:
@@ -559,6 +590,7 @@ class ScopedHistory:
             return []
         fetch_lim = max(1, int(limit))
         with self._db.read() as conn:
+            excluded = prompt_exclusions(conn, self.scope.scope_id, "events")
             silver_rows = conn.execute(
                 """
                 SELECT event_id, sender_id, sender_name, content, is_bot,
@@ -591,7 +623,7 @@ class ScopedHistory:
                         items.append(d)
                         seen_eids.add(eid)
         items.sort(key=lambda r: float(r.get("source_time") or r.get("created_at") or 0.0))
-        return items[-fetch_lim:]
+        return [r for r in items[-fetch_lim:] if r["event_id"] not in excluded]
 
     def append_turn_in_tx(
         self,

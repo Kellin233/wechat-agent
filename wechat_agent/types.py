@@ -13,7 +13,7 @@ from typing import Any, Literal
 
 ScopeType = Literal["dm", "group"]
 ActorKind = Literal["user", "system"]
-MemoryCategory = Literal["private", "member_trait", "group_culture", "episodic"]
+MemoryCategory = Literal["private", "member_trait", "group_culture", "persona_note", "episodic"]
 
 
 @dataclass(frozen=True)

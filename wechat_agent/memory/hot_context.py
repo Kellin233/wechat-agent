@@ -11,6 +11,7 @@ from typing import Any, Sequence
 
 from wechat_agent.memory.context import ContextSection
 from wechat_agent.memory.redaction import collect_scope_runtime_names, redact_text
+from wechat_agent.memory.service import prompt_exclusions
 from wechat_agent.storage.db import Database
 
 HOT_MEMORY_SECTION_ID = "hot_memory"
@@ -99,9 +100,10 @@ def build_hot_memory_section(
             """,
             (scope_id,),
         ).fetchall()
+        excluded_styles = prompt_exclusions(conn, scope_id, "styles")
         styles = conn.execute(
             """
-            SELECT situation, style, source_event_ids_json, updated_at
+            SELECT id, situation, style, source_event_ids_json, updated_at
             FROM expression_styles
             WHERE scope_id = ?
             ORDER BY updated_at DESC, id DESC
@@ -139,7 +141,7 @@ def build_hot_memory_section(
     query = redact_text(current_text, runtime_names=runtime_names)
     ranked: list[tuple[int, str, str]] = []
     for row in styles:
-        if not fresh(row["source_event_ids_json"]):
+        if str(row["id"]) in excluded_styles or not fresh(row["source_event_ids_json"]):
             continue
         situation = _safe(row["situation"], 40, runtime_names)
         style = _safe(row["style"], _MAX_STYLE_CHARS, runtime_names)

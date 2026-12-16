@@ -179,6 +179,12 @@ def _h_list_memories(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
         subject_id = match[0]
 
     items = ctx.memory.list_items(subject_id=subject_id, limit=20)
+    if ctx.scope.scope_type == "group" and not target:
+        with ctx.db.read() as conn:
+            row = conn.execute("SELECT persona FROM scopes WHERE scope_id=?", (ctx.scope.scope_id,)).fetchone()
+        role = (row["persona"] if row else "") or getattr(ctx.config, "default_persona", "")
+        if role:
+            items += ctx.memory.list_items(subject_id=role, category="persona_note", limit=3)
     if not items:
         msg = "当前会话暂无长期记忆。"
         return ToolResult(ok=True, data={"items": []}, display_text=msg, llm_summary=msg)
@@ -190,6 +196,8 @@ def _h_list_memories(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
             label = f"群友:{ctx.memory.get_member_name(it.subject_id)}"
         elif it.category == "group_culture":
             label = "群特征"
+        elif it.category == "persona_note":
+            label = "本群角色背景"
         elif it.category == "episodic":
             label = "事件"
         else:

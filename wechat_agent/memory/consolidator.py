@@ -15,6 +15,7 @@ import time
 from typing import Any, Callable, Sequence
 
 from wechat_agent.memory.redaction import collect_scope_runtime_names, redact_text
+from wechat_agent.memory.service import prompt_exclusions
 from wechat_agent.providers.base import LLMProvider
 from wechat_agent.storage.db import Database
 
@@ -38,6 +39,7 @@ CONSOLIDATION_INSTRUCTIONS = """\
 2. 不要输出真实账号、群号、密钥、IP、手机号或任何记录之外的信息。
 3. profiles 的 profile_text 是累计画像：如果提供了已有画像，请在新画像中保留仍然有效的旧信息。
 4. 没有可靠内容时，episode 用 null，profiles/styles 用空数组；不要为了凑数而编造。
+5. Bot 的回复仅供理解对话，不能单凭它推断群友偏好、群内共识或表达习惯。
 """
 
 _MAX_LINE_CHARS = 300
@@ -74,19 +76,21 @@ def _watermark(db: Database, scope_id: str) -> int:
 
 def _load_batch(db: Database, scope_id: str, after_id: int, limit: int) -> list[dict[str, Any]]:
     with db.read() as conn:
+        excluded = prompt_exclusions(conn, scope_id, "events")
         rows = conn.execute(
             """
             SELECT id, event_id, sender_id, is_bot, content, source_time, created_at
             FROM normalized_messages
             WHERE scope_id = ?
               AND id > ?
+              AND event_id NOT IN (SELECT value FROM json_each(?))
               AND event_id NOT IN (
                   SELECT source_event_id FROM forgotten_sources WHERE scope_id = ?
               )
             ORDER BY id ASC
             LIMIT ?
             """,
-            (scope_id, int(after_id), scope_id, int(limit)),
+            (scope_id, int(after_id), json.dumps(sorted(excluded)), scope_id, int(limit)),
         ).fetchall()
     return [dict(r) for r in rows]
 
