@@ -1,4 +1,5 @@
 """Offline regression tests for quoted shares."""
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -21,7 +22,8 @@ def ctx(tmp_path):
     provider = Mock()
     provider.chat.return_value.content = "unrelated"
     yield SimpleNamespace(db=db, scope=SimpleNamespace(scope_id="g", scope_type="group"),
-                          event_id="q", provider=provider, config=SimpleNamespace(media_dir=tmp_path),
+                          event_id="q", provider=provider,
+                          config=SimpleNamespace(media_dir=tmp_path, max_video_mb=30, video_target_mb=14),
                           deadline_monotonic=0, raw_args="")
     db.close()
     web.clear_url_result_cache()
@@ -96,3 +98,95 @@ def test_unquoted_request_uses_only_recent_share(ctx, when, expected):
     add(ctx, "a", A, kind="card")
     add(ctx, "q", "上面的商品价格呢", when=when)
     assert web._share_target(ctx) == expected
+
+
+@pytest.mark.parametrize("url,title", [(WEIBO, "Sina Visitor System"), (A, "小红书")])
+def test_placeholder_never_passed_to_model(ctx, monkeypatch, url, title):
+    page = {"url": url, "title": title, "content": title, "image_urls": []}
+    monkeypatch.setattr(web, "fetch_url_text", lambda *a, **kw: page)
+    monkeypatch.setattr(web, "parse_xiaohongshu_rich", lambda *a, **kw: None)
+    monkeypatch.setattr(web, "render_public_share", lambda *a, **kw: None, raising=False)
+    ctx.provider.chat.return_value.content = "错误摘要"
+    text, items, _ = web.build_auto_url_reply(provider=ctx.provider, url=url,
+        media_dir=ctx.config.media_dir, fallback_text="[分享卡片] 示例标题\n链接：" + url)
+    assert not ctx.provider.chat.called and not items
+    assert title not in text and "示例标题" in text and "分享卡片" in text
+    assert not web._h_read_url(ctx, {"url": url}).ok
+
+
+@pytest.mark.parametrize(("url", "body"), [
+    (A, "商品甲\n页面标价 ¥59\n已售 20"),
+    (WEIBO, "这是微博原帖正文。"),
+])
+def test_shared_read_path_strips_tracking_and_serves_real_content(ctx, monkeypatch, url, body):
+    render = Mock(return_value=body)
+    monkeypatch.setattr(web, "render_public_share", render, raising=False)
+    monkeypatch.setattr(web, "fetch_url_text", lambda *a, **kw: {"title": "小红书", "content": "小红书"})
+    monkeypatch.setattr(web, "parse_xiaohongshu_rich", lambda *a, **kw: None)
+    dirty = url + "?share_id=fixture#other"
+    text, items, rec = web.build_auto_url_reply(provider=ctx.provider, url=dirty, media_dir=ctx.config.media_dir)
+    assert body in text and "fixture" not in text and not items
+    assert rec["url"] == url and render.call_args.args[0] == url
+    assert not ctx.provider.chat.called
+    res = web._h_read_url(ctx, {"url": url})
+    assert res.ok and body in res.llm_summary and render.call_count == 1
+    web.clear_url_result_cache()
+    res = web._h_read_url(ctx, {"url": dirty})
+    assert res.ok and body in res.llm_summary and render.call_count == 2
+
+
+def test_no_cached_failure_or_cross_group_caption(ctx, monkeypatch):
+    render = Mock(side_effect=[None, "成功获取的正文"])
+    monkeypatch.setattr(web, "render_public_share", render, raising=False)
+    def send(title):
+        return web.build_auto_url_reply(provider=ctx.provider, url=WEIBO,
+            media_dir=ctx.config.media_dir, fallback_text=f"[分享卡片] {title}\n链接：{WEIBO}")
+    assert "上个群" in send("上个群")[0]
+    text = send("本群")[0]
+    assert "成功获取的正文" in text and "上个群" not in text
+    assert render.call_count == 2
+
+
+def test_expired_budget_and_content_filter(ctx, monkeypatch):
+    render = Mock(return_value="OnlyFans #nsfw porn")
+    monkeypatch.setattr(web, "render_public_share", render, raising=False)
+    ctx.deadline_monotonic = time.monotonic() + .5
+    assert not web._h_read_url(ctx, {"url": WEIBO}).ok
+    assert not render.called
+    ctx.deadline_monotonic = 0
+    assert web._h_read_url(ctx, {"url": WEIBO}).data["nsfw_blocked"]
+    assert not ctx.provider.chat.called
+
+
+def test_known_visitor_page_never_reaches_generic_summary(ctx, monkeypatch):
+    monkeypatch.setattr(web, "fetch_url_text", lambda *a, **kw: {
+        "title": "Sina Visitor System", "content": "Sina Visitor System", "image_urls": [],
+        "url": "https://passport.weibo.com/visitor/"})
+    reply = web.build_auto_url_reply(provider=ctx.provider, url="https://t.cn/example",
+                                     media_dir=ctx.config.media_dir)
+    assert not ctx.provider.chat.called
+    assert "验证" in reply[0] and "Sina Visitor" not in reply[0]
+
+
+def test_short_link_resolves_to_product_instead_of_summarizing_an_empty_page(ctx, monkeypatch):
+    link = "https://xhslink.com/example"
+    monkeypatch.setattr(web, "parse_xiaohongshu_rich", lambda *a, **kw: None)
+    monkeypatch.setattr(web, "fetch_url_text", lambda *a, **kw: {
+        "url": A + "?share_id=fixture", "title": "小红书", "content": "小红书", "image_urls": []})
+    render = Mock(return_value="商品甲\n页面标价：¥59")
+    monkeypatch.setattr(web, "render_public_share", render, raising=False)
+    text = web.build_auto_url_reply(provider=ctx.provider, url=link, media_dir=ctx.config.media_dir)[0]
+    assert "¥59" in text and "fixture" not in text and render.call_args.args[0] == A
+    assert not ctx.provider.chat.called
+
+
+def test_product_cache_expires_after_five_minutes(ctx, monkeypatch):
+    render = Mock(side_effect=["商品甲 ¥59", "商品甲 ¥79"])
+    monkeypatch.setattr(web, "render_public_share", render, raising=False)
+    now = time.time()
+    monkeypatch.setattr(web.time, "time", lambda: now)
+    monkeypatch.setattr(web, "parse_xiaohongshu_rich", lambda *a, **kw: None)
+    monkeypatch.setattr(web, "fetch_url_text", lambda *a, **kw: {"url": A, "title": "", "content": ""})
+    web.build_auto_url_reply(provider=ctx.provider, url=A, media_dir=ctx.config.media_dir)
+    now += 301
+    assert "¥79" in web._h_read_url(ctx, {"url": A}).llm_summary

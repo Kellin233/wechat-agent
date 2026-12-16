@@ -29,6 +29,7 @@ from wechat_agent.config import DEFAULT_VIDEO_SEND_MAX_MB
 from wechat_agent.core.tools import ToolContext, ToolRegistry, ToolSpec
 from wechat_agent.providers.base import LLMProvider
 from wechat_agent.storage.db import Database
+from wechat_agent.tools.public_share import public_target, render_public_share
 from wechat_agent.types import OutboundItem, ToolResult
 
 URL_RE = re.compile(r"https?://[^\s<>'\"）)】，。！？]+", re.IGNORECASE)
@@ -344,6 +345,36 @@ def _build_url_vision_images(
     return data_urls
 
 
+_UNAVAILABLE = "未能读取原页面，可能需要验证或登录。可打开原链接查看，或发截图继续。"
+
+
+def _card_only(caption: str, target: str) -> str:
+    """Only use an explicitly labeled card title on the local reply, never in the shared cache."""
+    first = caption.strip().split("\n", 1)[0]
+    match = re.fullmatch(r"\[(?:分享卡片|小红书分享|微博分享)\]\s*(.{1,120})", first)
+    title = match[1].strip() if match else ""
+    if title and not extract_urls(title) and not _is_nsfw_social_content(title=title):
+        return _neutralize_external_mentions(f"分享卡片标题：{title}\n{_UNAVAILABLE}\n{target}")
+    return f"{_UNAVAILABLE}\n{target}"
+
+
+def _public_record(target: str, *, deadline: float = 0) -> dict[str, Any] | None:
+    remaining = deadline - time.monotonic() - 2.0 if deadline else 22.0
+    if remaining <= 1:
+        return None
+    body = render_public_share(target, timeout=remaining)
+    if not body:
+        return None
+    goods = "/goods-detail/" in target
+    platform = "xiaohongshu" if goods else "weibo"
+    if _is_nsfw_social_content(text=body, url=target):
+        return _make_blocked_record(platform, target)
+    label = "小红书商品" if goods else "微博原文"
+    text = _neutralize_external_mentions(f"{label}\n{body}\n🔗 {target}")
+    return {"platform": platform, "url": target, "text": text, "ts": time.time(),
+            "rendered": True, "image_paths": []}
+
+
 def summarize_url(
     provider: LLMProvider,
     url: str,
@@ -351,6 +382,7 @@ def summarize_url(
     fallback_text: str = "",
     media_dir: Path | None = None,
     allow_fallback_only: bool = True,
+    deadline: float = 0,
 ) -> str:
     try:
         page = fetch_url_text(url)
@@ -367,6 +399,19 @@ def summarize_url(
     if _is_nsfw_social_content(title=page_title, text=page_content, url=page_url):
         return _NSFW_BLOCK_MESSAGE
 
+    # A short link may resolve to a public post or product only after HTTP redirects.
+    target = public_target(page_url)
+    if target:
+        rec = _public_record(target, deadline=deadline)
+        if rec is None:
+            return _UNAVAILABLE
+        return _NSFW_BLOCK_MESSAGE if rec.get("nsfw_blocked") else rec["text"]
+
+    # The HTML title alone is sometimes returned as the entire page body.
+    if (page_title.strip().casefold() == "sina visitor system"
+            or urllib.parse.urlsplit(page_url).hostname == "passport.weibo.com"
+            or (page_title.strip() == "小红书" and page_content.strip() == "小红书" and not page.get("image_urls"))):
+        return _UNAVAILABLE
     img_data_urls = _build_url_vision_images(
         list(page.get("image_urls") or ()),
         referer=str(page.get("url") or url),
@@ -843,6 +888,9 @@ def canonicalize_social_url(url: str) -> str:
         return ""
     try:
         p = urllib.parse.urlparse(u)
+        target = public_target(u)
+        if target:
+            return target
     except Exception:
         return u
     host = (p.hostname or "").lower()
@@ -1854,6 +1902,9 @@ def build_auto_url_reply(
     blocked_platform = lookup_blocked_url(db, scope_id, url)
     if blocked_platform is not None:
         return _NSFW_BLOCK_MESSAGE, (), _make_blocked_record(blocked_platform, url)
+    target = public_target(url)
+    if target or urllib.parse.urlsplit(url).hostname in ("t.cn", "xhslink.com", "www.xhslink.com"):
+        cache_ttl_s = min(cache_ttl_s, 300.0)
     cache_key = canonicalize_social_url(url)
     # Never serve a cached attachment prepared under different video limits.
     video_policy = (max_video_bytes, video_target_bytes, video_send_max_bytes,
@@ -1895,7 +1946,13 @@ def build_auto_url_reply(
     try:
         host = (urllib.parse.urlparse(url).hostname or "").lower()
         res: tuple[str, tuple[OutboundItem, ...], dict[str, Any] | None] | None = None
-        if any(d in host for d in ("xiaohongshu.com", "xhslink.com", "rednote.com")):
+        if target:
+            rec = _public_record(target)
+            if rec is None:
+                return _card_only(fallback_text, target), (), None
+            text = _NSFW_BLOCK_MESSAGE if rec.get("nsfw_blocked") else rec["text"]
+            res = (_prepend_post_summary(provider, text, rec), (), rec)
+        elif any(d in host for d in ("xiaohongshu.com", "xhslink.com", "rednote.com")):
             res = parse_xiaohongshu_rich(
                 url,
                 media_dir,
@@ -1935,6 +1992,8 @@ def build_auto_url_reply(
                 media_dir=media_dir,
                 allow_fallback_only=False,
             )
+            if summary == _UNAVAILABLE:
+                return _UNAVAILABLE, (), None
             if summary == _NSFW_BLOCK_MESSAGE:
                 res = (summary, (), _make_blocked_record("web", url))
             else:
@@ -2190,6 +2249,20 @@ def _h_url_summary(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
                 llm_summary=_NSFW_BLOCK_MESSAGE,
             )
         focus = str(args.get("focus") or "").strip()
+        target = public_target(url)
+        if target:
+            rec = lookup_cached_url_record(target, ttl_s=min(300, getattr(ctx.config, "url_cache_ttl_s", 300)))
+            if not rec:
+                rec = _public_record(target, deadline=ctx.deadline_monotonic)
+            if not rec:
+                return ToolResult(ok=False, error="share_unavailable", display_text=_UNAVAILABLE,
+                                  llm_summary=_UNAVAILABLE)
+            if rec.get("nsfw_blocked"):
+                remember_blocked_url(ctx.db, ctx.scope.scope_id, target, rec["platform"])
+                return ToolResult(ok=True, data={"nsfw_blocked": True}, display_text=_NSFW_BLOCK_MESSAGE,
+                                  llm_summary=_NSFW_BLOCK_MESSAGE)
+            return ToolResult(ok=True, data={"source": "public_page", "platform": rec["platform"]},
+                              display_text=rec["text"], llm_summary=rec["text"])
         # 1. Fast path: reuse cached share record (including video keyframe grid!) without re-downloading
         cached_rec = lookup_cached_url_record(url)
         if cached_rec is None:
@@ -2263,7 +2336,9 @@ def _h_url_summary(ctx: ToolContext, args: dict[str, Any]) -> ToolResult:
                 outbound_media=safe_media,
             )
 
-        text = summarize_url(ctx.provider, url, media_dir=media_dir)
+        text = summarize_url(ctx.provider, url, media_dir=media_dir, deadline=ctx.deadline_monotonic)
+        if text == _UNAVAILABLE:
+            return ToolResult(ok=False, display_text=text, llm_summary=text, error="share_unavailable")
         if text == _NSFW_BLOCK_MESSAGE:
             rec = _make_blocked_record("web", url)
             remember_blocked_url(ctx.db, ctx.scope.scope_id, url, "web")
@@ -2499,7 +2574,7 @@ def register_web_tools(registry: ToolRegistry) -> None:
             expose_to_llm=True,
             expensive=True,
             description=(
-                "读取公网网页/GitHub/小红书/B站链接的正文与配图内容（带 SSRF 防护）；"
+                "读取公网网页、GitHub、微博、小红书笔记或商品、B站链接的可见内容。"
                 "不传 url 时优先读取当前消息引用的分享卡片，其次读取当前会话中明确的最近分享。"
             ),
             parameters_schema={
